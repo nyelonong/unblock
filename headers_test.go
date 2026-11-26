@@ -1,6 +1,7 @@
 package unblock
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 
@@ -122,5 +123,77 @@ func TestDefaultAttemptsUseKnownProfiles(t *testing.T) {
 		if _, ok := profiles.MappedTLSClients[a.Profile]; !ok {
 			t.Errorf("attempt uses unknown profile %q", a.Profile)
 		}
+	}
+}
+
+func TestBuildRequestHeadersNavigateVsCORS(t *testing.T) {
+	navReq := Request{Method: http.MethodGet, URL: "https://api.example.com/home"}
+	navMode, err := resolveFetchMode(http.MethodGet, navReq)
+	if err != nil || navMode != FetchModeNavigate {
+		t.Fatalf("resolveFetchMode(GET) = %q, %v; want %q", navMode, err, FetchModeNavigate)
+	}
+	nav := buildRequestHeaders("chrome_133", nil, http.MethodGet, navReq, navMode)
+	if nav["sec-fetch-dest"] != "document" || nav["sec-fetch-mode"] != "navigate" || nav["sec-fetch-site"] != "none" {
+		t.Errorf("navigate sec-fetch = %v", nav)
+	}
+	if nav["sec-fetch-user"] != "?1" || nav["upgrade-insecure-requests"] != "1" {
+		t.Errorf("navigate flags missing: %v", nav)
+	}
+
+	postReq := Request{
+		Method:      http.MethodPost,
+		URL:         "https://api.example.com:443/v1/next",
+		Referer:     "https://api.example.com/watch?v=1",
+		ContentType: "application/json",
+		Body:        []byte(`{}`),
+	}
+	corsMode, err := resolveFetchMode(http.MethodPost, postReq)
+	if err != nil || corsMode != FetchModeCORS {
+		t.Fatalf("resolveFetchMode(POST) = %q, %v; want %q", corsMode, err, FetchModeCORS)
+	}
+	cors := buildRequestHeaders("chrome_133", map[string]string{"x-client": "base"}, http.MethodPost, postReq, corsMode)
+	if cors["accept"] != "*/*" || cors["sec-fetch-dest"] != "empty" || cors["sec-fetch-mode"] != "cors" {
+		t.Errorf("cors headers = %v", cors)
+	}
+	if cors["sec-fetch-site"] != "same-origin" || cors["origin"] != "https://api.example.com" {
+		t.Errorf("same-origin derivation = site %q, origin %q", cors["sec-fetch-site"], cors["origin"])
+	}
+	if _, ok := cors["sec-fetch-user"]; ok {
+		t.Error("cors request must omit sec-fetch-user")
+	}
+	if _, ok := cors["upgrade-insecure-requests"]; ok {
+		t.Error("cors request must omit upgrade-insecure-requests")
+	}
+	if cors["content-type"] != "application/json" || cors["x-client"] != "base" {
+		t.Errorf("merged headers = %v", cors)
+	}
+
+	crossGet := Request{
+		Method:    http.MethodGet,
+		URL:       "https://cdn.other.com/data.json",
+		Referer:   "https://app.example.com/dashboard",
+		FetchMode: FetchModeCORS,
+		Headers:   map[string]string{"X-Client": "per-req"},
+	}
+	cross := buildRequestHeaders("chrome_133", map[string]string{"x-client": "base"}, http.MethodGet, crossGet, FetchModeCORS)
+	if cross["sec-fetch-site"] != "cross-site" || cross["origin"] != "https://app.example.com" {
+		t.Errorf("cross-origin GET cors = site %q, origin %q", cross["sec-fetch-site"], cross["origin"])
+	}
+	if cross["x-client"] != "per-req" {
+		t.Errorf("per-request header override = %q, want per-req", cross["x-client"])
+	}
+
+	v6Req := Request{
+		Method:  http.MethodPost,
+		URL:     "https://[::1]:443/rpc",
+		Referer: "https://[::1]/app",
+	}
+	v6 := buildRequestHeaders("chrome_133", nil, http.MethodPost, v6Req, FetchModeCORS)
+	if v6["sec-fetch-site"] != "same-origin" || v6["origin"] != "https://[::1]" {
+		t.Errorf("IPv6 origin = site %q, origin %q", v6["sec-fetch-site"], v6["origin"])
+	}
+
+	if _, err := resolveFetchMode(http.MethodGet, Request{FetchMode: "bogus"}); err == nil {
+		t.Error("want error on unsupported FetchMode")
 	}
 }

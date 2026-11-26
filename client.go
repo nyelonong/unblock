@@ -91,6 +91,22 @@ type Options struct {
 	Dialer *net.Dialer
 }
 
+// Request describes an HTTP request with optional per-call headers, referer,
+// body, and browser fetch mode.
+type Request struct {
+	Method      string
+	URL         string
+	Headers     map[string]string
+	Referer     string
+	ContentType string
+	Body        []byte
+	// FetchMode selects FetchModeNavigate ("navigate") or FetchModeCORS
+	// ("cors"). Empty defaults to FetchModeCORS when Body != nil,
+	// ContentType != "", or Method is POST/PUT/PATCH/DELETE, and
+	// FetchModeNavigate otherwise.
+	FetchMode string
+}
+
 // Response is a fully-read response, truncated at MaxBody.
 type Response struct {
 	StatusCode int
@@ -117,9 +133,8 @@ func (r *Response) Blocked() *Block { return Classify(r) }
 
 // Client is a fetcher with a browser fingerprint.
 type Client struct {
-	opts    Options
-	headers map[string]string
-	client  tlsclient.HttpClient
+	opts   Options
+	client tlsclient.HttpClient
 
 	mu sync.Mutex
 	h1 tlsclient.HttpClient
@@ -135,7 +150,7 @@ func New(opts Options) *Client {
 	if opts.MaxBody == 0 {
 		opts.MaxBody = DefaultMaxBody
 	}
-	c := &Client{opts: opts, headers: mergeHeaders(opts.Profile, opts.Headers)}
+	c := &Client{opts: opts}
 	if tc, err := build(opts, opts.ForceHTTP1); err == nil {
 		c.client = tc
 	} else {
@@ -204,19 +219,36 @@ func (c *Client) Head(ctx context.Context, url string) (*Response, error) {
 // INTERNAL_ERROR), the request is retried once over HTTP/1.1 with the same TLS
 // fingerprint. Half of the time budget is reserved for that second attempt.
 func (c *Client) Do(ctx context.Context, method, url string) (*Response, error) {
-	return c.doWithBody(ctx, method, url, "", nil)
+	return c.DoRequest(ctx, Request{Method: method, URL: url})
 }
 
-// Post sends a request with a body, which is what JSON endpoints behind a WAF
-// need (for example YouTube's continuation calls). The fingerprint is the same
-// as for Get.
+// Post sends a request with a body using FetchModeCORS defaults, which is what
+// JSON endpoints behind a WAF expect (for example YouTube continuation or
+// GraphQL calls). The TLS/HTTP fingerprint is the same as for Get.
 func (c *Client) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error) {
-	return c.doWithBody(ctx, http.MethodPost, url, contentType, body)
+	return c.DoRequest(ctx, Request{
+		Method:      http.MethodPost,
+		URL:         url,
+		ContentType: contentType,
+		Body:        body,
+	})
 }
 
-func (c *Client) doWithBody(ctx context.Context, method, url, contentType string, body []byte) (*Response, error) {
+// DoRequest performs a request with per-call headers, referer, body, and fetch
+// mode, applying the same HTTP/1.1 stream-error fallback as Do.
+func (c *Client) DoRequest(ctx context.Context, r Request) (*Response, error) {
+	method := strings.ToUpper(strings.TrimSpace(r.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	mode, err := resolveFetchMode(method, r)
+	if err != nil {
+		return nil, err
+	}
+	reqHeaders := buildRequestHeaders(c.opts.Profile, c.opts.Headers, method, r, mode)
+
 	if c.opts.ForceHTTP1 {
-		return c.attempt(ctx, method, url, contentType, body, c.clientFor(true), 1)
+		return c.attempt(ctx, method, r.URL, reqHeaders, r.Body, c.clientFor(true), 1)
 	}
 
 	// Reserve half the budget for the fallback, so a hanging first attempt does
@@ -230,7 +262,7 @@ func (c *Client) doWithBody(ctx context.Context, method, url, contentType string
 		}
 	}
 
-	resp, err := c.attempt(primaryCtx, method, url, contentType, body, c.clientFor(false), 1)
+	resp, err := c.attempt(primaryCtx, method, r.URL, reqHeaders, r.Body, c.clientFor(false), 1)
 	if err == nil {
 		return resp, nil
 	}
@@ -241,7 +273,7 @@ func (c *Client) doWithBody(ctx context.Context, method, url, contentType string
 	if h1 == nil {
 		return nil, err
 	}
-	return c.attempt(ctx, method, url, contentType, body, h1, 2)
+	return c.attempt(ctx, method, r.URL, reqHeaders, r.Body, h1, 2)
 }
 
 // CloseIdleConnections closes the keep-alive connections the client holds. Call
@@ -277,9 +309,9 @@ func (c *Client) clientFor(forceH1 bool) tlsclient.HttpClient {
 	return c.h1
 }
 
-func (c *Client) attempt(ctx context.Context, method, url, contentType string, body []byte, client tlsclient.HttpClient, attempt int) (*Response, error) {
+func (c *Client) attempt(ctx context.Context, method, url string, headers map[string]string, body []byte, client tlsclient.HttpClient, attempt int) (*Response, error) {
 	if client == nil {
-		return c.stdAttempt(ctx, method, url, contentType, body, attempt)
+		return c.stdAttempt(ctx, method, url, headers, body, attempt)
 	}
 
 	var reader io.Reader
@@ -290,11 +322,8 @@ func (c *Client) attempt(ctx context.Context, method, url, contentType string, b
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range c.headers {
+	for k, v := range headers {
 		req.Header.Set(k, v)
-	}
-	if contentType != "" {
-		req.Header.Set("content-type", contentType)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -323,7 +352,7 @@ func (c *Client) attempt(ctx context.Context, method, url, contentType string, b
 
 // stdAttempt is the path without impersonation, used when the TLS client could
 // not be built (for example an unsupported profile on a given platform).
-func (c *Client) stdAttempt(ctx context.Context, method, url, contentType string, body []byte, attempt int) (*Response, error) {
+func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map[string]string, body []byte, attempt int) (*Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -332,11 +361,8 @@ func (c *Client) stdAttempt(ctx context.Context, method, url, contentType string
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range c.headers {
+	for k, v := range headers {
 		req.Header.Set(k, v)
-	}
-	if contentType != "" {
-		req.Header.Set("content-type", contentType)
 	}
 	hc := &http.Client{Timeout: c.opts.Timeout}
 	if c.opts.Dialer != nil {

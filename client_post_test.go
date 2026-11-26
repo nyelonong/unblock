@@ -76,3 +76,59 @@ func TestGetStillHasNoBody(t *testing.T) {
 		t.Fatalf("Get: %v", err)
 	}
 }
+
+func TestPostCORSWireHeadersAndDoRequestIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"dest":    r.Header.Get("Sec-Fetch-Dest"),
+			"mode":    r.Header.Get("Sec-Fetch-Mode"),
+			"site":    r.Header.Get("Sec-Fetch-Site"),
+			"user":    r.Header.Get("Sec-Fetch-User"),
+			"upgrade": r.Header.Get("Upgrade-Insecure-Requests"),
+			"origin":  r.Header.Get("Origin"),
+			"referer": r.Header.Get("Referer"),
+			"token":   r.Header.Get("Authorization"),
+		})
+	}))
+	defer srv.Close()
+
+	c := New(Options{Profile: "chrome_133", Timeout: 5 * time.Second})
+	ctx := context.Background()
+
+	postResp, err := c.DoRequest(ctx, Request{
+		Method:      http.MethodPost,
+		URL:         srv.URL + "/api",
+		Referer:     srv.URL + "/page",
+		Headers:     map[string]string{"Authorization": "Bearer secret"},
+		ContentType: "application/json",
+		Body:        []byte(`{"k":1}`),
+	})
+	if err != nil {
+		t.Fatalf("DoRequest(POST): %v", err)
+	}
+	var gotPost map[string]string
+	if err := json.Unmarshal(postResp.Body, &gotPost); err != nil {
+		t.Fatalf("decode post: %v", err)
+	}
+	if gotPost["dest"] != "empty" || gotPost["mode"] != "cors" || gotPost["site"] != "same-origin" {
+		t.Errorf("POST sec-fetch = %v", gotPost)
+	}
+	if gotPost["user"] != "" || gotPost["upgrade"] != "" {
+		t.Errorf("POST leaked navigation headers: %v", gotPost)
+	}
+	if gotPost["origin"] != srv.URL || gotPost["referer"] != srv.URL+"/page" || gotPost["token"] != "Bearer secret" {
+		t.Errorf("POST origin/referer/auth = %v", gotPost)
+	}
+
+	getResp, err := c.Get(ctx, srv.URL+"/page")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var gotGet map[string]string
+	if err := json.Unmarshal(getResp.Body, &gotGet); err != nil {
+		t.Fatalf("decode get: %v", err)
+	}
+	if gotGet["dest"] != "document" || gotGet["mode"] != "navigate" || gotGet["token"] != "" {
+		t.Errorf("subsequent GET should stay isolated in navigate mode, got %v", gotGet)
+	}
+}

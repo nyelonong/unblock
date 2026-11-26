@@ -43,11 +43,16 @@ type Fetcher interface {
 	Head(ctx context.Context, url string) (*Response, error)
 }
 
-// Poster is the extra surface Ladder.Post needs from each rung. *Client
-// satisfies it. It is separate from Fetcher so a fetcher that only reads
-// still works everywhere else.
+// Poster is the extra surface Ladder.Post needs from each rung when the rung
+// does not implement Requester. *Client satisfies both.
 type Poster interface {
 	Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
+}
+
+// Requester is the per-request surface Ladder.DoRequest uses when a rung
+// supports full Request options. *Client satisfies it.
+type Requester interface {
+	DoRequest(ctx context.Context, req Request) (*Response, error)
 }
 
 // DefaultAttempts is the measured starting order.
@@ -226,12 +231,12 @@ func (l *Ladder) WithFetcherFactory(f func(Attempt) Fetcher) *Ladder {
 
 // Get fetches a URL, walking the ladder.
 func (l *Ladder) Get(ctx context.Context, url string) (*Response, error) {
-	return l.do(ctx, http.MethodGet, url, "", nil)
+	return l.DoRequest(ctx, Request{Method: http.MethodGet, URL: url})
 }
 
 // Head sends a HEAD request, walking the ladder.
 func (l *Ladder) Head(ctx context.Context, url string) (*Response, error) {
-	return l.do(ctx, http.MethodHead, url, "", nil)
+	return l.DoRequest(ctx, Request{Method: http.MethodHead, URL: url})
 }
 
 // Post sends a request with a body, walking the ladder, with the same cooldown
@@ -243,7 +248,19 @@ func (l *Ladder) Head(ctx context.Context, url string) (*Response, error) {
 // whether a request that failed in transit reached the origin, and Client
 // already resends over HTTP/1.1 after an HTTP/2 failure.
 func (l *Ladder) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error) {
-	return l.do(ctx, http.MethodPost, url, contentType, body)
+	return l.DoRequest(ctx, Request{
+		Method:      http.MethodPost,
+		URL:         url,
+		ContentType: contentType,
+		Body:        body,
+	})
+}
+
+// DoRequest walks the ladder with per-request headers, referer, body, and
+// fetch mode. Repeat-safety caveats match Post whenever req carries a body or
+// non-idempotent method.
+func (l *Ladder) DoRequest(ctx context.Context, req Request) (*Response, error) {
+	return l.do(ctx, req)
 }
 
 // Winner returns the fetcher that produced the most recent successful response.
@@ -286,7 +303,16 @@ func (l *Ladder) Last() []AttemptResult {
 	return out
 }
 
-func (l *Ladder) do(ctx context.Context, method, url, contentType string, body []byte) (*Response, error) {
+func (l *Ladder) do(ctx context.Context, req Request) (*Response, error) {
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	if _, err := resolveFetchMode(method, req); err != nil {
+		return nil, err
+	}
+
+	url := req.URL
 	host := HostOf(url)
 	if l.cool != nil && !l.cool.Allow(host) {
 		return nil, &CooldownError{Host: host, Remaining: l.cool.Remaining(host)}
@@ -296,6 +322,7 @@ func (l *Ladder) do(ctx context.Context, method, url, contentType string, body [
 		return nil, errors.New("unblock: no attempts configured")
 	}
 
+	needsRequester := len(req.Headers) > 0 || req.Referer != "" || req.FetchMode != ""
 	order := l.attemptOrder(host)
 	results := make([]AttemptResult, 0, len(order))
 	var lastBlock *Block
@@ -334,20 +361,46 @@ func (l *Ladder) do(ctx context.Context, method, url, contentType string, body [
 
 		var resp *Response
 		var err error
-		switch method {
-		case http.MethodHead:
-			resp, err = f.Head(ctx, url)
-		case http.MethodPost:
-			p, ok := f.(Poster)
-			if !ok {
+		if rq, ok := f.(Requester); ok {
+			resp, err = rq.DoRequest(ctx, req)
+		} else if needsRequester {
+			l.clearWinner(host)
+			l.record(results, nil)
+			l.parkHost(host, lastBlock)
+			return nil, fmt.Errorf("unblock: the fetcher for %s cannot execute custom Request options", a)
+		} else {
+			switch method {
+			case http.MethodHead:
+				if req.Body != nil || req.ContentType != "" {
+					l.clearWinner(host)
+					l.record(results, nil)
+					l.parkHost(host, lastBlock)
+					return nil, fmt.Errorf("unblock: the fetcher for %s cannot send HEAD with body options", a)
+				}
+				resp, err = f.Head(ctx, url)
+			case http.MethodPost:
+				p, ok := f.(Poster)
+				if !ok {
+					l.clearWinner(host)
+					l.record(results, nil)
+					l.parkHost(host, lastBlock)
+					return nil, fmt.Errorf("unblock: the fetcher for %s cannot send POST requests", a)
+				}
+				resp, err = p.Post(ctx, url, req.ContentType, req.Body)
+			case http.MethodGet:
+				if req.Body != nil || req.ContentType != "" {
+					l.clearWinner(host)
+					l.record(results, nil)
+					l.parkHost(host, lastBlock)
+					return nil, fmt.Errorf("unblock: the fetcher for %s cannot send GET with body options", a)
+				}
+				resp, err = f.Get(ctx, url)
+			default:
 				l.clearWinner(host)
 				l.record(results, nil)
 				l.parkHost(host, lastBlock)
-				return nil, fmt.Errorf("unblock: the fetcher for %s cannot send POST requests", a)
+				return nil, fmt.Errorf("unblock: the fetcher for %s cannot send %s requests", a, method)
 			}
-			resp, err = p.Post(ctx, url, contentType, body)
-		default:
-			resp, err = f.Get(ctx, url)
 		}
 
 		if err != nil {

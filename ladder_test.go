@@ -667,3 +667,54 @@ func TestLadderCanceledContextPreservesWinnerAndStopsEarly(t *testing.T) {
 		t.Error("caller context cancellation must not evict a working host winner")
 	}
 }
+
+type fakeRequester struct {
+	fakeFetcher
+	seen *[]Request
+}
+
+func (f *fakeRequester) DoRequest(ctx context.Context, req Request) (*Response, error) {
+	*f.seen = append(*f.seen, req)
+	return f.Get(ctx, req.URL)
+}
+
+func TestLadderDoRequestPropagatesPerCallOptions(t *testing.T) {
+	var seen []Request
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if a.ProtocolRacing {
+				return &fakeRequester{fakeFetcher: fakeFetcher{resp: okResp("HTTP/3.0")}, seen: &seen}
+			}
+			return &fakeRequester{fakeFetcher: fakeFetcher{resp: blockedResp()}, seen: &seen}
+		})
+
+	req := Request{
+		Method:      http.MethodPost,
+		URL:         ladderURL,
+		Referer:     "https://client.test/watch",
+		Headers:     map[string]string{"X-Token": "abc"},
+		ContentType: "application/json",
+		Body:        []byte(`{"id":7}`),
+	}
+	resp, err := l.DoRequest(context.Background(), req)
+	if err != nil || resp.Proto != "HTTP/3.0" {
+		t.Fatalf("DoRequest = %+v, %v", resp, err)
+	}
+	if len(seen) != 2 || seen[1].Referer != req.Referer || seen[1].Headers["X-Token"] != "abc" {
+		t.Fatalf("seen requests = %+v", seen)
+	}
+
+	var badCalls int
+	cd := NewCooldown(time.Hour)
+	lBad := NewLadder(Options{}).
+		WithCooldown(cd).
+		WithFetcherFactory(func(Attempt) Fetcher {
+			return &fakeFetcher{resp: okResp("HTTP/2.0"), calls: &badCalls}
+		})
+	if _, err := lBad.DoRequest(context.Background(), Request{URL: ladderURL, FetchMode: "invalid"}); err == nil {
+		t.Fatal("want error on invalid FetchMode")
+	}
+	if badCalls != 0 || !cd.Allow(HostOf(ladderURL)) {
+		t.Errorf("invalid FetchMode must fail before calling fetchers or marking cooldown (calls=%d)", badCalls)
+	}
+}
