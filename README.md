@@ -6,7 +6,7 @@ A Go HTTP client that **looks like a browser** at the network layer, and **knows
 c := unblock.New(unblock.Options{})
 resp, err := c.Get(ctx, "https://example.com")
 if b := resp.Blocked(); b != nil {
-    fmt.Println(b.Kind, b.Hint) // CF_CHALLENGE / CF_BLOCK_1020 / WAF_GENERIC / ...
+    fmt.Println(b.Kind, b.Provider, b.Hint) // CF_CHALLENGE / CF_BLOCK_1020 / WAF_GENERIC / ...
 }
 ```
 
@@ -99,7 +99,7 @@ Need h3 *and* an egress? The tunnel has to carry UDP: WireGuard, SOCKS5 UDP
 ASSOCIATE, or MASQUE (CONNECT-UDP). An HTTP proxy cannot do it, no matter how it
 is configured.
 
-## 4. The ladder: one call, several attempts
+## 5. The ladder: one call, several attempts
 
 A single fetch is a gamble on one fingerprint. `Ladder` walks an ordered list of
 attempts and stops at the first rung that gets an answer:
@@ -107,12 +107,13 @@ attempts and stops at the first rung that gets an answer:
 ```go
 l := unblock.NewLadder(unblock.Options{Timeout: 20 * time.Second}).
     WithMaxAttempts(4).
+    WithWinnerTTL(time.Hour).
     WithCooldown(unblock.NewCooldown(6 * time.Hour))
 
 resp, err := l.Get(ctx, url)
 resp, err = l.Post(ctx, apiURL, "application/json", body) // read-only APIs only
 
-for _, a := range l.Last() {          // what each rung did
+for _, a := range resp.Trail {        // concurrency-safe trail for this call
     fmt.Println(a.String(), a.Proto, a.HTTPStatus, a.BlockKind)
 }
 ```
@@ -122,35 +123,47 @@ racing HTTP/3 → the same profile over HTTP/1.1 → `firefox_123` over HTTP/1.1
 
 Rules that make it predictable:
 
-- A WAF block means "try the next rung".
+- A fingerprint-sensitive WAF block (`CF_CHALLENGE`, `CF_BLOCK_1010`,
+  `CF_BLOCK_1020`, `WAF_GENERIC`, ...) means "try the next rung".
+- An IP-bound block (`CF_BLOCK_1009` country block, `CF_BLOCK_1015` or
+  `WAF_RATE_LIMIT` rate limit) stops the walk immediately — switching profiles
+  on the same IP cannot help and only extends the block.
 - Any answer from the origin — 200, 404, even 500 — ends the walk. Changing
   fingerprints cannot fix a page that does not exist.
-- All rungs blocked → `*BlockedError` (wraps `ErrBlocked`) carrying the last
-  block and the full trail. The ladder never invents a verdict.
-- `WithCooldown` parks a host after a block; the next call returns
-  `*CooldownError` instead of hammering.
-- `Winner()` returns the fetcher that worked, so follow-up requests reuse the
-  same fingerprint.
+- Per-host winner memory (`DefaultWinnerTTL = 1h`, disable with
+  `WithWinnerTTL(0)`) starts follow-up requests to the same host at the last
+  winning rung, and falls back to the remaining rungs if it stops working.
+- `Response.Trail` carries the per-call rung trail safely across goroutines;
+  `WinnerFor(host)` returns that host's cached winner (`Last()` and `Winner()`
+  still report the most recent walk).
+- All tried rungs blocked → `*BlockedError` (wraps `ErrBlocked`) carrying the
+  last block and the full trail. The ladder never invents a verdict.
+- `WithCooldown` parks a host after a block (honoring `Block.RetryAfter` when
+  the WAF sends `Retry-After`); the next call returns `*CooldownError` instead
+  of hammering.
 - `WithFetcherFactory` swaps how a rung is served (tests). For `Post`, the
   fetcher must also implement `Poster`.
-- `Post` walks the same rungs and shares the cooldown. The next rung resends the
-  body after a block, so use it only for requests that are safe to repeat.
+- `Post` walks the same rungs and shares winner memory and cooldown. The next
+  rung resends the body after a block, so use it only for requests that are safe
+  to repeat.
 
-Cost: a healthy site costs 1 request; a WAF-protected one usually 2 (HTTP/3
-wins); a network without UDP needs 3.
+Cost: a healthy site costs 1 request; a WAF-protected one costs 2 on the first
+visit (HTTP/3 wins) and 1 on follow-up visits while winner memory is warm.
 
 ## 6. Block classification
 
-Four different situations hide behind HTTP 403, and each needs a different action. `Classify` tells them apart from headers and body, with no extra requests:
+Different situations hide behind HTTP 403, 429, and 503, and each needs a different action. `Classify` tells them apart from headers and body, with no extra requests:
 
 | `Kind` | Marker | What to do |
 |---|---|---|
 | `CF_CHALLENGE` | `cf-mitigated: challenge`, `_cf_chl_opt`, `Just a moment` | needs a browser that executes JS |
-| `CF_BLOCK_1010` | `Error 1010` | browser signature banned: use a TLS profile, not a spoofed UA |
-| `CF_BLOCK_1009` | `Error 1009` | country block: needs a local proxy |
-| `CF_BLOCK_1015` | `Error 1015` | rate limited: add a cooldown |
-| `CF_BLOCK_1020` | `Error 1020` | firewall rule rejected the ASN/datacenter |
-| `WAF_GENERIC` | `x-sucuri-id`, `x-datadome`, `x-akamai-request-id`, `x-iinfo` | third-party WAF |
+| `CF_BLOCK_1010` | `Error 1010` / `error code: 1010` | browser signature banned: use a TLS profile, not a spoofed UA |
+| `CF_BLOCK_1009` | `Error 1009` / `error code: 1009` | country block: needs a local proxy |
+| `CF_BLOCK_1015` | `Error 1015` / `error code: 1015` / CF `429` | rate limited: add a cooldown (`RetryAfter` when sent) |
+| `CF_BLOCK_1020` | `Error 1020` / `error code: 1020` | firewall rule rejected the ASN/datacenter |
+| `WAF_CHALLENGE` | `x-vercel-mitigated: challenge`, `x-amzn-waf-action: challenge`/`captcha`, DataDome/PerimeterX captcha | third-party JS/captcha challenge (`b.Provider` names the vendor) |
+| `WAF_RATE_LIMIT` | `429` with third-party WAF headers (`x-datadome`, `x-sucuri-id`, ...) | third-party WAF rate limit (`b.RateLimited() == true`) |
+| `WAF_GENERIC` | `403`/`503` with `x-sucuri-id`, `x-datadome`, `x-akamai-request-id`, `x-iinfo`, `x-amzn-waf-action: block`, `x-vercel-mitigated` | third-party WAF block (`b.Provider` names the vendor) |
 
 Note that a block is a statement about *this* request: same URL, same profile,
 different protocol can answer `200`. Before concluding a host is unreachable,
@@ -159,18 +172,21 @@ try `ProtocolRacing` (HTTP/3) and `ForceHTTP1`.
 ```go
 b := unblock.Classify(resp)
 if b != nil {
-    log.Printf("blocked: %s (ray %s) — %s", b.Kind, b.RayID, b.Hint)
+    log.Printf("blocked: %s (%s, ray %s) — %s", b.Kind, b.Provider, b.RayID, b.Hint)
 }
 if b.Challenge() {
-    // the only category a browser can resolve
+    // managed JS/captcha challenge (Cloudflare or third-party WAF)
+}
+if b.RateLimited() {
+    // back off for b.RetryAfter or a host cooldown window
 }
 ```
 
-A plain 403 from the origin (a normal "forbidden" page, a login wall) is intentionally **not** treated as a block — that is not an anti-bot concern.
+Plain origin `403` and `429` responses (a normal "forbidden" page, a login wall, or an application JSON quota error behind Cloudflare CDN) are intentionally **not** treated as WAF blocks.
 
 ## Per-host cooldown
 
-Cloudflare blocks are sticky: hammering the same host within a short window tends to escalate the block. `Cooldown` buys distance:
+Cloudflare blocks are sticky: hammering the same host within a short window tends to escalate the block. `Cooldown` buys distance, and `MarkFor` honors upstream `Retry-After` durations when available:
 
 ```go
 cd := unblock.NewCooldown(6 * time.Hour)
@@ -181,7 +197,7 @@ if !cd.Allow(host) {
 }
 resp, err := c.Get(ctx, url)
 if b := resp.Blocked(); b != nil {
-    cd.Mark(host)
+    cd.MarkFor(host, b.RetryAfter) // falls back to 6h when RetryAfter is 0
 }
 ```
 
@@ -239,25 +255,31 @@ func (c *Client) CloseIdleConnections()
 
 func DefaultHeaders(profile string) map[string]string
 func Classify(r *Response) *Block
+func (b *Block) Challenge() bool
+func (b *Block) RateLimited() bool
 func HostOf(rawURL string) string
 func NewCooldown(window time.Duration) *Cooldown
+func (c *Cooldown) Mark(host string)
+func (c *Cooldown) MarkFor(host string, d time.Duration)
 
 func NewLadder(base Options, attempts ...Attempt) *Ladder
 func DefaultAttempts() []Attempt
 func (l *Ladder) WithMaxAttempts(n int) *Ladder
+func (l *Ladder) WithWinnerTTL(d time.Duration) *Ladder
 func (l *Ladder) WithCooldown(c *Cooldown) *Ladder
 func (l *Ladder) WithFetcherFactory(f func(Attempt) Fetcher) *Ladder
 func (l *Ladder) Get(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Head(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
 func (l *Ladder) Winner() Fetcher
+func (l *Ladder) WinnerFor(host string) Fetcher
 func (l *Ladder) Last() []AttemptResult
 func (l *Ladder) CloseIdleConnections()
 ```
 
 `Options`: `Profile`, `ProxyURL`, `Timeout`, `MaxBody`, `Headers`, `ForceHTTP1`, `ProtocolRacing`, `InsecureSkipVerify`, `Dialer`.
 
-`Response`: `StatusCode`, `Header`, `Body`, `FinalURL`, `Proto`, `Attempts`, `HTTP1`, plus `Get(header)` and `Blocked()`.
+`Response`: `StatusCode`, `Header`, `Body`, `FinalURL`, `Proto`, `Attempts`, `HTTP1`, `Trail`, plus `Get(header)` and `Blocked()`.
 
 ## Test
 
@@ -265,7 +287,7 @@ func (l *Ladder) CloseIdleConnections()
 go test ./...
 ```
 
-Covers a real httptest server, body limits, custom headers, `ForceHTTP1`, 9 block-classification variants, and cooldown behaviour.
+Covers a real httptest server, body limits, custom headers, `ForceHTTP1`, WAF block/challenge/rate-limit classification variants, per-host winner memory, and cooldown behaviour.
 
 ## License
 

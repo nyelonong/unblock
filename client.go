@@ -104,6 +104,9 @@ type Response struct {
 	Attempts int
 	// HTTP1 is true when the response came from the HTTP/1.1 fallback path.
 	HTTP1 bool
+	// Trail records each rung attempted when the response came from a Ladder.
+	// Direct Client calls leave it nil.
+	Trail []AttemptResult
 }
 
 // Get returns the value of a response header.

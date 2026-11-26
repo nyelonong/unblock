@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -293,5 +295,375 @@ func TestLadderPostKeepsTrailWhenARungCannotPost(t *testing.T) {
 	var cool *CooldownError
 	if _, err := l.Get(context.Background(), ladderURL); !errors.As(err, &cool) {
 		t.Fatalf("Get after the blocked rung err = %v, want CooldownError", err)
+	}
+}
+
+func TestLadderRemembersWinningRungPerHost(t *testing.T) {
+	var h2Calls atomic.Int32
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if a.ProtocolRacing {
+				return &fakeFetcher{resp: okResp("HTTP/3.0")}
+			}
+			h2Calls.Add(1)
+			return &fakeFetcher{resp: blockedResp()}
+		})
+
+	resp1, err := l.Get(context.Background(), "https://alpha.test/page-1")
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	if len(resp1.Trail) != 2 || resp1.Trail[0].OK || !resp1.Trail[1].OK {
+		t.Fatalf("first Trail = %+v, want [blocked, ok]", resp1.Trail)
+	}
+	if got := h2Calls.Load(); got != 1 {
+		t.Fatalf("h2Calls after first Get = %d, want 1", got)
+	}
+	if l.WinnerFor("https://alpha.test/page-2") == nil {
+		t.Fatal("WinnerFor(alpha.test) = nil, want cached fetcher")
+	}
+
+	resp2, err := l.Get(context.Background(), "https://alpha.test/page-2")
+	if err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
+	if len(resp2.Trail) != 1 || !resp2.Trail[0].ProtocolRacing || !resp2.Trail[0].OK {
+		t.Fatalf("second Trail = %+v, want single HTTP/3 winner rung", resp2.Trail)
+	}
+	if got := h2Calls.Load(); got != 1 {
+		t.Fatalf("h2Calls after warm Get = %d, want 1 (rung 0 should be bypassed)", got)
+	}
+
+	resp3, err := l.Get(context.Background(), "https://beta.test/page-1")
+	if err != nil {
+		t.Fatalf("other host Get: %v", err)
+	}
+	if len(resp3.Trail) != 2 || h2Calls.Load() != 2 {
+		t.Fatalf("other host Trail = %+v, h2Calls = %d, want 2 rungs and h2Calls=2", resp3.Trail, h2Calls.Load())
+	}
+}
+
+func TestLadderFallsBackWhenRememberedWinnerBlocks(t *testing.T) {
+	var blockH3 atomic.Bool
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			switch {
+			case a.ProtocolRacing:
+				if blockH3.Load() {
+					return &fakeFetcher{resp: blockedResp()}
+				}
+				return &fakeFetcher{resp: okResp("HTTP/3.0")}
+			case a.ForceHTTP1:
+				return &fakeFetcher{resp: okResp("HTTP/1.1")}
+			default:
+				return &fakeFetcher{resp: blockedResp()}
+			}
+		})
+
+	if _, err := l.Get(context.Background(), "https://drift.test/1"); err != nil {
+		t.Fatalf("warm-up Get: %v", err)
+	}
+
+	blockH3.Store(true)
+	resp2, err := l.Get(context.Background(), "https://drift.test/2")
+	if err != nil {
+		t.Fatalf("fallback Get: %v", err)
+	}
+	if resp2.Proto != "HTTP/1.1" || len(resp2.Trail) != 3 {
+		t.Fatalf("fallback resp = proto %q, trail %+v; want HTTP/1.1 after 3 rungs", resp2.Proto, resp2.Trail)
+	}
+
+	resp3, err := l.Get(context.Background(), "https://drift.test/3")
+	if err != nil {
+		t.Fatalf("updated winner Get: %v", err)
+	}
+	if resp3.Proto != "HTTP/1.1" || len(resp3.Trail) != 1 || !resp3.Trail[0].ForceHTTP1 {
+		t.Fatalf("updated winner resp = proto %q, trail %+v; want single HTTP/1.1 rung", resp3.Proto, resp3.Trail)
+	}
+}
+
+func TestLadderFallsBackOnWinnerErrorAndEvictsWhenAllFail(t *testing.T) {
+	var failH3 atomic.Bool
+	var blockAll atomic.Bool
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if blockAll.Load() {
+				return &fakeFetcher{resp: blockedResp()}
+			}
+			switch {
+			case a.ProtocolRacing:
+				if failH3.Load() {
+					return &fakeFetcher{err: errors.New("quic timeout")}
+				}
+				return &fakeFetcher{resp: okResp("HTTP/3.0")}
+			case a.ForceHTTP1:
+				return &fakeFetcher{resp: okResp("HTTP/1.1")}
+			default:
+				return &fakeFetcher{resp: blockedResp()}
+			}
+		})
+
+	if _, err := l.Get(context.Background(), "https://err-drift.test/1"); err != nil {
+		t.Fatalf("warm-up Get: %v", err)
+	}
+
+	failH3.Store(true)
+	resp, err := l.Get(context.Background(), "https://err-drift.test/2")
+	if err != nil || resp.Proto != "HTTP/1.1" || len(resp.Trail) != 3 {
+		t.Fatalf("error-fallback resp = %+v, err = %v; want HTTP/1.1 after 3 rungs", resp, err)
+	}
+	if resp.Trail[0].Error == "" {
+		t.Errorf("first rung in trail = %+v, want recorded transport error", resp.Trail[0])
+	}
+
+	blockAll.Store(true)
+	if _, err := l.Get(context.Background(), "https://err-drift.test/3"); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("all-blocked Get err = %v, want ErrBlocked", err)
+	}
+	if l.WinnerFor("https://err-drift.test/3") != nil {
+		t.Error("broken winner should be evicted when every rung fails")
+	}
+}
+
+func TestLadderWinnerTTLExpiryAndDisable(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	l := NewLadder(Options{}).
+		WithWinnerTTL(10 * time.Minute).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if a.ProtocolRacing {
+				return &fakeFetcher{resp: okResp("HTTP/3.0")}
+			}
+			return &fakeFetcher{resp: blockedResp()}
+		})
+	l.now = func() time.Time { return now }
+
+	if _, err := l.Get(context.Background(), ladderURL); err != nil {
+		t.Fatalf("initial Get: %v", err)
+	}
+	if l.WinnerFor(ladderURL) == nil {
+		t.Fatal("winner should be cached before TTL expiry")
+	}
+
+	now = now.Add(10*time.Minute + time.Second)
+	if l.WinnerFor(ladderURL) != nil {
+		t.Fatal("winner should expire once TTL elapses")
+	}
+	resp, err := l.Get(context.Background(), ladderURL)
+	if err != nil || len(resp.Trail) != 2 {
+		t.Fatalf("post-expiry Get trail = %+v, err = %v; want 2 rungs", resp.Trail, err)
+	}
+
+	l.WithWinnerTTL(0)
+	if l.WinnerFor(ladderURL) != nil {
+		t.Fatal("WithWinnerTTL(0) should clear cached winners")
+	}
+	respDisabled, err := l.Get(context.Background(), ladderURL)
+	if err != nil || len(respDisabled.Trail) != 2 || l.WinnerFor(ladderURL) != nil {
+		t.Fatalf("disabled TTL trail = %+v, winner = %v; want 2 rungs and no cached winner", respDisabled.Trail, l.WinnerFor(ladderURL))
+	}
+}
+
+func TestLadderWinnerBoundedEviction(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	l := NewLadder(Options{}).
+		WithWinnerTTL(time.Minute).
+		WithFetcherFactory(func(Attempt) Fetcher {
+			return &fakeFetcher{resp: okResp("HTTP/2.0")}
+		})
+	l.now = func() time.Time { return now }
+
+	if _, err := l.Get(context.Background(), "https://earliest.test/"); err != nil {
+		t.Fatalf("earliest Get: %v", err)
+	}
+	l.WithWinnerTTL(time.Hour)
+	for i := 1; i <= maxHostWinners; i++ {
+		host := "https://host-" + time.Duration(i).String() + ".test/"
+		if _, err := l.Get(context.Background(), host); err != nil {
+			t.Fatalf("Get(%s): %v", host, err)
+		}
+	}
+
+	l.mu.Lock()
+	n := len(l.winners)
+	l.mu.Unlock()
+	if n > maxHostWinners {
+		t.Fatalf("winners = %d, want <= %d", n, maxHostWinners)
+	}
+	if l.WinnerFor("https://earliest.test/") != nil {
+		t.Error("earliest-expiring winner should have been evicted at capacity")
+	}
+}
+
+func TestLadderShortCircuitsIPBoundBlocks(t *testing.T) {
+	cases := []struct {
+		name     string
+		first    *Response
+		wantKind string
+	}{
+		{
+			name: "cf country block 1009",
+			first: &Response{
+				StatusCode: 403,
+				Header:     http.Header{"Server": []string{"cloudflare"}, "Cf-Ray": []string{"abc"}},
+				Body:       []byte("<h2>Error 1009</h2>Access denied"),
+			},
+			wantKind: "CF_BLOCK_1009",
+		},
+		{
+			name: "cf rate limit 429 1015",
+			first: &Response{
+				StatusCode: 429,
+				Header:     http.Header{"Server": []string{"cloudflare"}, "Cf-Ray": []string{"abc"}},
+				Body:       []byte("error code: 1015"),
+			},
+			wantKind: "CF_BLOCK_1015",
+		},
+		{
+			name: "third-party waf 429 rate limit",
+			first: &Response{
+				StatusCode: 429,
+				Header:     http.Header{"X-Datadome": []string{"protected"}},
+				Body:       []byte("rate limited"),
+			},
+			wantKind: "WAF_RATE_LIMIT",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			l := NewLadder(Options{}).
+				WithFetcherFactory(func(a Attempt) Fetcher {
+					if a.ProtocolRacing {
+						return &fakeFetcher{resp: okResp("HTTP/3.0"), calls: &calls}
+					}
+					return &fakeFetcher{resp: tc.first, calls: &calls}
+				})
+
+			_, err := l.Get(context.Background(), ladderURL)
+			var be *BlockedError
+			if !errors.As(err, &be) {
+				t.Fatalf("err = %v, want *BlockedError", err)
+			}
+			if be.Block.Kind != tc.wantKind {
+				t.Errorf("kind = %s, want %s", be.Block.Kind, tc.wantKind)
+			}
+			if calls != 1 || len(be.Attempts) != 1 {
+				t.Errorf("calls = %d, attempts = %d; want 1 (IP-bound blocks must not hammer remaining rungs)", calls, len(be.Attempts))
+			}
+		})
+	}
+
+	t.Run("cf challenge still tries http3 rung", func(t *testing.T) {
+		challenge := &Response{
+			StatusCode: 403,
+			Header:     http.Header{"Server": []string{"cloudflare"}, "Cf-Mitigated": []string{"challenge"}},
+			Body:       []byte("Just a moment..."),
+		}
+		l := NewLadder(Options{}).
+			WithFetcherFactory(func(a Attempt) Fetcher {
+				if a.ProtocolRacing {
+					return &fakeFetcher{resp: okResp("HTTP/3.0")}
+				}
+				return &fakeFetcher{resp: challenge}
+			})
+
+		resp, err := l.Get(context.Background(), ladderURL)
+		if err != nil || resp.Proto != "HTTP/3.0" || len(resp.Trail) != 2 {
+			t.Fatalf("resp = %+v, err = %v; want HTTP/3 recovery on rung 2", resp, err)
+		}
+	})
+}
+
+func TestLadderCooldownHonorsRetryAfter(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	cd := NewCooldown(6 * time.Hour)
+	cd.now = func() time.Time { return now }
+
+	rateLimited := &Response{
+		StatusCode: 429,
+		Header:     http.Header{"Server": []string{"cloudflare"}, "Retry-After": []string{"90"}},
+		Body:       []byte("error code: 1015"),
+	}
+	l := NewLadder(Options{}).
+		WithCooldown(cd).
+		WithFetcherFactory(func(Attempt) Fetcher {
+			return &fakeFetcher{resp: rateLimited}
+		})
+	l.now = func() time.Time { return now }
+
+	if _, err := l.Get(context.Background(), ladderURL); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("Get err = %v, want ErrBlocked", err)
+	}
+	if got := cd.Remaining(HostOf(ladderURL)); got != 90*time.Second {
+		t.Fatalf("cooldown remaining = %s, want 90s from Retry-After", got)
+	}
+}
+
+func TestLadderConcurrentTrailIsolation(t *testing.T) {
+	sharedH2 := okResp("HTTP/2.0")
+	sharedH3 := okResp("HTTP/3.0")
+
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if a.ProtocolRacing {
+				return &fakeFetcher{resp: sharedH3}
+			}
+			return &fakeFetcher{resp: sharedH2}
+		})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			url := "https://concurrent.test/"
+			if id%2 == 1 {
+				url = "https://concurrent-alt.test/"
+			}
+			resp, err := l.Get(context.Background(), url)
+			if err != nil {
+				t.Errorf("Get(%s): %v", url, err)
+				return
+			}
+			if len(resp.Trail) != 1 || !resp.Trail[0].OK {
+				t.Errorf("unexpected Trail: %+v", resp.Trail)
+				return
+			}
+			resp.Trail[0].Error = "caller-local"
+			_ = l.Last()
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestLadderCanceledContextPreservesWinnerAndStopsEarly(t *testing.T) {
+	var calls int
+	l := NewLadder(Options{}).
+		WithFetcherFactory(func(a Attempt) Fetcher {
+			if a.ProtocolRacing {
+				return &fakeFetcher{resp: okResp("HTTP/3.0"), calls: &calls}
+			}
+			return &fakeFetcher{resp: blockedResp(), calls: &calls}
+		})
+	if _, err := l.Get(context.Background(), ladderURL); err != nil {
+		t.Fatalf("seed Get: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var canceledCalls int
+	l.WithFetcherFactory(func(Attempt) Fetcher {
+		return &fakeFetcher{err: ctx.Err(), calls: &canceledCalls}
+	})
+
+	if _, err := l.Get(ctx, ladderURL); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Get err = %v, want context.Canceled", err)
+	}
+	if canceledCalls != 1 {
+		t.Errorf("canceledCalls = %d, want 1 (must not walk remaining rungs after cancellation)", canceledCalls)
+	}
+	if l.WinnerFor(ladderURL) == nil {
+		t.Error("caller context cancellation must not evict a working host winner")
 	}
 }
