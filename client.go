@@ -27,6 +27,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	neturl "net/url"
 	"strings"
 	"sync"
@@ -80,8 +81,9 @@ type Options struct {
 	// AllowedContentTypes restricts response media types (e.g. "text/*",
 	// "application/json", "*+json"). Disallowed responses close the stream
 	// before reading the body and fail with ErrDisallowedContentType. On
-	// 202/403/405/429/503, text/html and text/plain are still read (capped at
-	// 64 KiB when not explicitly allowed) so WAF block pages can be classified.
+	// 202/403/405/429/503, text/html, text/plain, and untyped/empty-body
+	// responses are still read (capped at 64 KiB when not explicitly allowed)
+	// so WAF block pages can be classified.
 	AllowedContentTypes []string
 
 	// ForceHTTP1 disables HTTP/2 negotiation entirely. Useful for servers that
@@ -112,6 +114,11 @@ type Options struct {
 	// (ignored when DisableRedirects is true). Exceeding the cap fails with
 	// ErrTooManyRedirects.
 	MaxRedirects int
+
+	// DisableCookies turns off automatic cookie storage and sending on this
+	// Client. When false, the primary and HTTP/1.1 fallback transports share one
+	// cookie jar.
+	DisableCookies bool
 
 	// Dialer opens every TCP connection, so its Control hook sees each resolved
 	// address, redirects included. Use it to refuse private networks when the URL
@@ -151,7 +158,8 @@ type Response struct {
 	Attempts int
 	// HTTP1 is true when the response came from the HTTP/1.1 fallback path.
 	HTTP1 bool
-	// Truncated is true when the response body exceeded MaxBody and was sliced.
+	// Truncated is true when the response body exceeded the read limit and was
+	// sliced.
 	Truncated bool
 	// Trail records each rung attempted when the response came from a Ladder.
 	// Direct Client calls leave it nil.
@@ -167,6 +175,8 @@ func (r *Response) Blocked() *Block { return Classify(r) }
 // Client is a fetcher with a browser fingerprint.
 type Client struct {
 	opts   Options
+	jar    tlsclient.CookieJar
+	stdJar http.CookieJar
 	client tlsclient.HttpClient
 
 	mu sync.Mutex
@@ -177,14 +187,18 @@ type Client struct {
 // client falls back to plain net/http so callers never have to handle an error
 // on the construction path.
 func New(opts Options) *Client {
-	if opts.Timeout == 0 {
+	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
 	}
-	if opts.MaxBody == 0 {
+	if opts.MaxBody <= 0 {
 		opts.MaxBody = DefaultMaxBody
 	}
 	c := &Client{opts: opts}
-	if tc, err := build(opts, opts.ForceHTTP1); err == nil {
+	if !opts.DisableCookies {
+		c.jar = tlsclient.NewCookieJar()
+		c.stdJar, _ = cookiejar.New(nil)
+	}
+	if tc, err := build(opts, opts.ForceHTTP1, c.jar); err == nil {
 		c.client = tc
 	} else {
 		c.client = nil // plain net/http path
@@ -192,11 +206,13 @@ func New(opts Options) *Client {
 	return c
 }
 
-func build(opts Options, forceH1 bool) (tlsclient.HttpClient, error) {
+func build(opts Options, forceH1 bool, jar tlsclient.CookieJar) (tlsclient.HttpClient, error) {
 	o := []tlsclient.HttpClientOption{
 		tlsclient.WithTimeoutSeconds(int(opts.Timeout.Seconds()) + 1),
 		tlsclient.WithClientProfile(profileByName(opts.Profile)),
-		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
+	}
+	if jar != nil {
+		o = append(o, tlsclient.WithCookieJar(jar))
 	}
 	if opts.InsecureSkipVerify {
 		o = append(o, tlsclient.WithInsecureSkipVerify())
@@ -320,6 +336,61 @@ func (c *Client) DoRequest(ctx context.Context, r Request) (*Response, error) {
 	return c.attempt(ctx, method, r.URL, reqHeaders, r.Body, h1, 2)
 }
 
+// Cookies returns the cookies currently stored for rawURL, or nil when cookies
+// are disabled or rawURL cannot be parsed.
+func (c *Client) Cookies(rawURL string) []*http.Cookie {
+	if c.opts.DisableCookies {
+		return nil
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	if c.client != nil && c.jar != nil {
+		raw := c.jar.Cookies(u)
+		if len(raw) == 0 {
+			return nil
+		}
+		out := make([]*http.Cookie, 0, len(raw))
+		for _, ck := range raw {
+			if ck != nil {
+				out = append(out, fromFHTTPCookie(ck))
+			}
+		}
+		return out
+	}
+	if c.stdJar != nil {
+		return c.stdJar.Cookies(u)
+	}
+	return nil
+}
+
+// SetCookies stores cookies for rawURL in the client's jar. It is a no-op when
+// Options.DisableCookies is true or rawURL has no scheme and host.
+func (c *Client) SetCookies(rawURL string, cookies []*http.Cookie) {
+	if c.opts.DisableCookies || len(cookies) == 0 {
+		return
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return
+	}
+	clean := make([]*http.Cookie, 0, len(cookies))
+	fc := make([]*fhttp.Cookie, 0, len(cookies))
+	for _, ck := range cookies {
+		if ck != nil {
+			clean = append(clean, ck)
+			fc = append(fc, toFHTTPCookie(ck))
+		}
+	}
+	if c.jar != nil && len(fc) > 0 {
+		c.jar.SetCookies(u, fc)
+	}
+	if c.stdJar != nil && len(clean) > 0 {
+		c.stdJar.SetCookies(u, clean)
+	}
+}
+
 // CloseIdleConnections closes the keep-alive connections the client holds. Call
 // it when the client is done, so a short-lived client does not keep sockets
 // open until the idle timeout.
@@ -344,7 +415,7 @@ func (c *Client) clientFor(forceH1 bool) tlsclient.HttpClient {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.h1 == nil {
-		tc, err := build(c.opts, true)
+		tc, err := build(c.opts, true, c.jar)
 		if err != nil {
 			return nil
 		}
@@ -391,7 +462,7 @@ func (c *Client) attempt(ctx context.Context, method, url string, headers map[st
 		Proto:      resp.Proto,
 		Attempts:   attempt,
 		HTTP1:      attempt == 2 || c.opts.ForceHTTP1,
-		Truncated:  truncated && limit == c.opts.MaxBody,
+		Truncated:  truncated,
 	}
 	if resp.Request != nil && resp.Request.URL != nil {
 		out.FinalURL = resp.Request.URL.String()
@@ -413,7 +484,7 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	hc := &http.Client{Timeout: c.opts.Timeout}
+	hc := &http.Client{Timeout: c.opts.Timeout, Jar: c.stdJar}
 	if c.opts.DisableRedirects {
 		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -471,11 +542,14 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 		FinalURL:   final,
 		Proto:      resp.Proto,
 		Attempts:   attempt,
-		Truncated:  truncated && limit == c.opts.MaxBody,
+		Truncated:  truncated,
 	}, nil
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, bool, error) {
+	if limit <= 0 {
+		limit = DefaultMaxBody
+	}
 	if limit == math.MaxInt64 {
 		b, err := io.ReadAll(r)
 		return b, false, err
@@ -488,6 +562,42 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, bool, error) {
 		return buf[:limit], true, nil
 	}
 	return buf, false, nil
+}
+
+func toFHTTPCookie(c *http.Cookie) *fhttp.Cookie {
+	return &fhttp.Cookie{
+		Name:       c.Name,
+		Value:      c.Value,
+		Quoted:     c.Quoted,
+		Path:       c.Path,
+		Domain:     c.Domain,
+		Expires:    c.Expires,
+		RawExpires: c.RawExpires,
+		MaxAge:     c.MaxAge,
+		Secure:     c.Secure,
+		HttpOnly:   c.HttpOnly,
+		SameSite:   fhttp.SameSite(c.SameSite),
+		Raw:        c.Raw,
+		Unparsed:   append([]string(nil), c.Unparsed...),
+	}
+}
+
+func fromFHTTPCookie(c *fhttp.Cookie) *http.Cookie {
+	return &http.Cookie{
+		Name:       c.Name,
+		Value:      c.Value,
+		Quoted:     c.Quoted,
+		Path:       c.Path,
+		Domain:     c.Domain,
+		Expires:    c.Expires,
+		RawExpires: c.RawExpires,
+		MaxAge:     c.MaxAge,
+		Secure:     c.Secure,
+		HttpOnly:   c.HttpOnly,
+		SameSite:   http.SameSite(c.SameSite),
+		Raw:        c.Raw,
+		Unparsed:   append([]string(nil), c.Unparsed...),
+	}
 }
 
 func checkContentType(method string, status int, rawCT string, allowed []string, maxBody int64) (int64, error) {
@@ -511,10 +621,11 @@ func checkContentType(method string, status int, rawCT string, allowed []string,
 	}
 
 	// Preserve WAF block classification on JSON/API-restricted clients when an
-	// upstream WAF returns an HTML or plain-text challenge/block page.
+	// upstream WAF returns an HTML, plain-text, or untyped/empty-body challenge
+	// or rate-limit response.
 	if (status == http.StatusAccepted || status == http.StatusForbidden || status == http.StatusMethodNotAllowed ||
 		status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) &&
-		(mediaType == "text/html" || mediaType == "text/plain") {
+		(mediaType == "" || mediaType == "text/html" || mediaType == "text/plain") {
 		if maxBody > wafTextCap {
 			return wafTextCap, nil
 		}
@@ -556,8 +667,20 @@ func matchMediaType(pattern, mediaType string) bool {
 	return false
 }
 
-// isHTTP2Error detects failures typical of HTTP/2 negotiation.
+// isHTTP2Error detects failures typical of HTTP/2 negotiation while ignoring
+// local guard errors and request URL substrings wrapped in *url.Error.
 func isHTTP2Error(err error) bool {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrPrivateAddress) ||
+		errors.Is(err, ErrTooManyRedirects) ||
+		errors.Is(err, ErrDisallowedContentType) {
+		return false
+	}
+	var ue *neturl.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "internal_error") ||
 		strings.Contains(s, "http/2") ||

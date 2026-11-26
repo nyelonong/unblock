@@ -26,40 +26,59 @@ c := unblock.New(unblock.Options{
 
 Conceptually the same as `curl_cffi` in Python, without a separate process.
 
-## 2. Headers follow the fingerprint
+## 2. Headers follow the fingerprint and fetch mode
 
 `tls-client` fingerprints the handshake and the HTTP/2 frames, but it leaves the
 headers alone. A bare client therefore sends `Go-http-client/2.0` **with a Chrome
 TLS fingerprint** — a mismatch any WAF will flag, and the kind of thing you only
 notice by looking at what the server actually receives.
 
-`unblock` derives a consistent header set from the profile:
+`unblock` derives a consistent header set from the profile and the request's
+fetch mode (`FetchModeNavigate` for `GET`/`HEAD`, `FetchModeCORS` for `Post` and
+API payloads):
 
-| Header | Source |
-|---|---|
-| `user-agent` | the profile's browser and version |
-| `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform` | same version, Chromium-family only |
-| `accept`, `accept-language`, `accept-encoding` | navigation defaults |
-| `sec-fetch-dest/mode/site/user`, `upgrade-insecure-requests` | navigation defaults |
+| Header | `navigate` (`GET`/`HEAD`) | `cors` (`Post` / subresource API) |
+|---|---|---|
+| `user-agent` | profile's browser and version | same |
+| `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform` | same version, Chromium-family only | same |
+| `accept` | navigation `text/html,...` | `*/*` |
+| `sec-fetch-dest` / `sec-fetch-mode` | `document` / `navigate` | `empty` / `cors` |
+| `sec-fetch-site` | `none` (`same-origin` / `cross-site` with `Referer`) | `same-origin` (`cross-site` when `Referer`/`Origin` differs) |
+| `sec-fetch-user`, `upgrade-insecure-requests` | `?1` (except iOS), `1` | omitted |
 
-So **no manual user-agent**. `unblock.DefaultHeaders("chrome_133")` is exported if
-you need the set. Override through `Options.Headers` only when the value stays
-consistent with the profile — `accept-language` is safe; a hand-written
-user-agent that disagrees with `sec-ch-ua` and the TLS fingerprint is worse than
-sending nothing at all.
+For per-request headers (`Authorization`, `If-None-Match`), `Referer`, or
+explicit `FetchMode` overrides without creating a new `Client`, use `DoRequest`:
 
-## 3. Automatic HTTP/1.1 fallback
+```go
+resp, err := c.DoRequest(ctx, unblock.Request{
+    Method:      http.MethodPost,
+    URL:         "https://example.com/api/graphql",
+    Referer:     "https://example.com/app",
+    Headers:     map[string]string{"x-csrf-token": token},
+    ContentType: "application/json",
+    Body:        payload,
+})
+```
 
-Some servers reject HTTP/2 negotiation with `RST_STREAM` (`stream ID 1; INTERNAL_ERROR`) even though TLS succeeded. `unblock` detects that error shape and retries **once** over HTTP/1.1 with the same TLS fingerprint.
+`unblock.DefaultHeaders("chrome_133")` returns the navigation defaults if you
+need the raw map. Override through `Options.Headers` or `Request.Headers` only
+when the value stays consistent with the profile.
+
+## 3. Automatic HTTP/1.1 fallback, body guards, and cookies
+
+Some servers reject HTTP/2 negotiation with `RST_STREAM` (`stream ID 1; INTERNAL_ERROR`) even though TLS succeeded. `unblock` detects that error shape and retries **once** over HTTP/1.1 with the same TLS fingerprint and the **same cookie jar**.
 
 The first attempt only gets half the time budget, so the retry is not starved by a hanging first try. `Response.Attempts` and `Response.HTTP1` report which path was used.
 
 ```go
 resp, _ := c.Get(ctx, url)
-fmt.Println(resp.Attempts) // 1, or 2 when the fallback was used
+fmt.Println(resp.Attempts, resp.Truncated) // Attempts: 1 or 2; Truncated: true if body exceeded MaxBody
 ```
 
-Force HTTP/1.1 always with `Options.ForceHTTP1`.
+- **Body caps & media types:** `Options.MaxBody` caps read bytes (`5 MiB` default) and sets `Response.Truncated = true` when sliced. `Options.AllowedContentTypes` (e.g. `[]string{"text/*", "application/json", "*+json"}`) closes unwanted binary streams (`video/mp4`, archives) before reading the body (`ErrDisallowedContentType`), while still allowing `text/html`, `text/plain`, and untyped/empty-body responses on `202`/`403`/`405`/`429`/`503` (capped at 64 KiB) so WAF block classification continues to work.
+- **Redirects:** `Options.DisableRedirects` returns `3xx` responses directly; `Options.MaxRedirects` caps hops (`ErrTooManyRedirects`).
+- **Cookies:** Enabled by default and shared across HTTP/2, HTTP/3, and HTTP/1.1 fallback (`c.Cookies(url)`, `c.SetCookies(url, cookies)`). Set `Options.DisableCookies: true` for stateless fetching.
+- **Force HTTP/1.1:** Set `Options.ForceHTTP1: true` when a host consistently tarpits HTTP/2.
 
 ## 4. HTTP/3 protocol racing
 
@@ -112,6 +131,7 @@ l := unblock.NewLadder(unblock.Options{Timeout: 20 * time.Second}).
 
 resp, err := l.Get(ctx, url)
 resp, err = l.Post(ctx, apiURL, "application/json", body) // read-only APIs only
+resp, err = l.DoRequest(ctx, unblock.Request{URL: apiURL, Referer: url, Headers: hdrs})
 
 for _, a := range resp.Trail {        // concurrency-safe trail for this call
     fmt.Println(a.String(), a.Proto, a.HTTPStatus, a.BlockKind)
@@ -141,11 +161,10 @@ Rules that make it predictable:
 - `WithCooldown` parks a host after a block (honoring `Block.RetryAfter` when
   the WAF sends `Retry-After`); the next call returns `*CooldownError` instead
   of hammering.
-- `WithFetcherFactory` swaps how a rung is served (tests). For `Post`, the
-  fetcher must also implement `Poster`.
-- `Post` walks the same rungs and shares winner memory and cooldown. The next
-  rung resends the body after a block, so use it only for requests that are safe
-  to repeat.
+- `WithFetcherFactory` swaps how a rung is served (tests). Custom fetchers can
+  implement `Poster` and `Requester`.
+- `Post` and `DoRequest` walk the same rungs and share winner memory and
+  cooldown. Use them only for requests that are safe to repeat.
 
 Cost: a healthy site costs 1 request; a WAF-protected one costs 2 on the first
 visit (HTTP/3 wins) and 1 on follow-up visits while winner memory is warm.
@@ -204,20 +223,16 @@ if b := resp.Blocked(); b != nil {
 ## Fetching URLs your users typed
 
 A server that fetches a user-supplied URL must not let it reach internal
-addresses (SSRF). Pass a `net.Dialer` whose `Control` hook refuses them; it runs
-after DNS resolution on every TCP connection, redirects included:
+addresses (SSRF). `PublicDialer()` refuses loopback, RFC 1918 private networks,
+link-local/cloud metadata (`169.254.169.254`), CGNAT (`100.64.0.0/10`), IPv4-mapped
+IPv6, NAT64, 6to4, multicast, and reserved ranges after DNS resolution on every
+TCP connection, redirects included:
 
 ```go
 c := unblock.New(unblock.Options{
-    Dialer: &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-        host, _, _ := net.SplitHostPort(address)
-        ip := net.ParseIP(host)
-        if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
-            ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-            return fmt.Errorf("%s is not public", host)
-        }
-        return nil
-    }},
+    Dialer:              unblock.PublicDialer(),
+    AllowedContentTypes: []string{"text/*", "application/json", "*+json", "*+xml"},
+    MaxRedirects:        5,
 })
 ```
 
@@ -251,9 +266,13 @@ func (c *Client) Get(ctx context.Context, url string) (*Response, error)
 func (c *Client) Head(ctx context.Context, url string) (*Response, error)
 func (c *Client) Do(ctx context.Context, method, url string) (*Response, error)
 func (c *Client) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
+func (c *Client) DoRequest(ctx context.Context, r Request) (*Response, error)
+func (c *Client) Cookies(rawURL string) []*http.Cookie
+func (c *Client) SetCookies(rawURL string, cookies []*http.Cookie)
 func (c *Client) CloseIdleConnections()
 
 func DefaultHeaders(profile string) map[string]string
+func PublicDialer() *net.Dialer
 func Classify(r *Response) *Block
 func (b *Block) Challenge() bool
 func (b *Block) RateLimited() bool
@@ -271,15 +290,18 @@ func (l *Ladder) WithFetcherFactory(f func(Attempt) Fetcher) *Ladder
 func (l *Ladder) Get(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Head(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
+func (l *Ladder) DoRequest(ctx context.Context, req Request) (*Response, error)
 func (l *Ladder) Winner() Fetcher
 func (l *Ladder) WinnerFor(host string) Fetcher
 func (l *Ladder) Last() []AttemptResult
 func (l *Ladder) CloseIdleConnections()
 ```
 
-`Options`: `Profile`, `ProxyURL`, `Timeout`, `MaxBody`, `Headers`, `ForceHTTP1`, `ProtocolRacing`, `InsecureSkipVerify`, `Dialer`.
+`Options`: `Profile`, `ProxyURL`, `Timeout`, `MaxBody`, `Headers`, `AllowedContentTypes`, `ForceHTTP1`, `ProtocolRacing`, `InsecureSkipVerify`, `DisableRedirects`, `MaxRedirects`, `DisableCookies`, `Dialer`.
 
-`Response`: `StatusCode`, `Header`, `Body`, `FinalURL`, `Proto`, `Attempts`, `HTTP1`, `Trail`, plus `Get(header)` and `Blocked()`.
+`Request`: `Method`, `URL`, `Headers`, `Referer`, `ContentType`, `Body`, `FetchMode`.
+
+`Response`: `StatusCode`, `Header`, `Body`, `FinalURL`, `Proto`, `Attempts`, `HTTP1`, `Truncated`, `Trail`, plus `Get(header)` and `Blocked()`.
 
 ## Test
 
@@ -287,7 +309,7 @@ func (l *Ladder) CloseIdleConnections()
 go test ./...
 ```
 
-Covers a real httptest server, body limits, custom headers, `ForceHTTP1`, WAF block/challenge/rate-limit classification variants, per-host winner memory, and cooldown behaviour.
+Covers a real httptest server, body limits and truncation, media-type and redirect guards, `PublicDialer()` SSRF prefixes, fetch-mode headers, shared cookie jars, `ForceHTTP1`, WAF block/challenge/rate-limit classification variants, per-host winner memory, and cooldown behaviour.
 
 ## License
 
