@@ -14,8 +14,13 @@ import (
 // reserved IP address.
 var ErrPrivateAddress = errors.New("unblock: non-public destination address")
 
-// Special-purpose non-public ranges that netip.Addr.IsGlobalUnicast still
-// reports as global unicast (IANA IPv4/IPv6 Special-Purpose Address Registries).
+// IANA allocates public IPv6 global unicast addresses exclusively out of 2000::/3.
+// Requiring it rejects deprecated IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96),
+// deprecated site-local (fec0::/10), NAT64, SRv6, and unallocated IETF blocks.
+var ipv6PublicUnicast = netip.MustParsePrefix("2000::/3")
+
+// Special-purpose non-public ranges inside otherwise-routable IPv4 or 2000::/3
+// IPv6 space (IANA IPv4/IPv6 Special-Purpose Address Registries).
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 791 "this network"
 	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared space
@@ -25,14 +30,10 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved + broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 well-known NAT64
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 local-use NAT64
-	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
 	netip.MustParsePrefix("2001::/23"),       // RFC 2928 IETF protocol / Teredo / benchmarking
 	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
 	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
 	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 documentation
-	netip.MustParsePrefix("5f00::/16"),       // RFC 9602 SRv6 SIDs
 }
 
 // PublicDialer returns a *net.Dialer whose Control hook refuses connections to
@@ -73,6 +74,9 @@ func isPublicAddr(addr netip.Addr) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is6() && !ipv6PublicUnicast.Contains(addr) {
 		return false
 	}
 	for _, p := range nonPublicPrefixes {

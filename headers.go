@@ -121,15 +121,6 @@ func chromeUA(major string) string {
 		major + ".0.0.0 Safari/537.36"
 }
 
-// mergeHeaders returns navigation defaults overridden by user headers.
-func mergeHeaders(profile string, user map[string]string) map[string]string {
-	out := DefaultHeaders(profile)
-	for k, v := range user {
-		out[strings.ToLower(k)] = v
-	}
-	return out
-}
-
 func resolveFetchMode(method string, req Request) (string, error) {
 	if raw := strings.ToLower(strings.TrimSpace(req.FetchMode)); raw != "" {
 		if raw == FetchModeNavigate || raw == FetchModeCORS {
@@ -203,6 +194,11 @@ func buildRequestHeaders(profile string, clientHeaders map[string]string, method
 
 	for k, v := range clientHeaders {
 		h[strings.ToLower(k)] = v
+	}
+	if req.Referer != "" {
+		if _, overridden := lookupFold(req.Headers, "referer"); !overridden {
+			h["referer"] = req.Referer
+		}
 	}
 	for k, v := range req.Headers {
 		h[strings.ToLower(k)] = v

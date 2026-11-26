@@ -93,13 +93,38 @@ func TestDefaultHeadersPSKSuffix(t *testing.T) {
 	}
 }
 
-func TestMergeHeadersOverride(t *testing.T) {
-	h := mergeHeaders("chrome_133", map[string]string{"ACCEPT-LANGUAGE": "id-ID,id;q=0.9"})
+func TestBuildRequestHeadersOverridesAndRefererPrecedence(t *testing.T) {
+	clientHeaders := map[string]string{
+		"ACCEPT-LANGUAGE": "id-ID,id;q=0.9",
+		"Referer":         "https://base.example/home",
+	}
+
+	h := buildRequestHeaders("chrome_133", clientHeaders, http.MethodPost, Request{
+		Method:  http.MethodPost,
+		URL:     "https://api.example/submit",
+		Referer: "https://req.example/form",
+	}, FetchModeCORS)
 	if h["accept-language"] != "id-ID,id;q=0.9" {
 		t.Errorf("override ignored: %q", h["accept-language"])
 	}
 	if !strings.Contains(h["user-agent"], "Chrome/") {
 		t.Error("defaults must survive an override of another header")
+	}
+	if h["referer"] != "https://req.example/form" {
+		t.Errorf("referer = %q, want Request.Referer to beat Options.Headers", h["referer"])
+	}
+	if h["origin"] != "https://req.example" || h["sec-fetch-site"] != "cross-site" {
+		t.Errorf("origin/site = %q / %q", h["origin"], h["sec-fetch-site"])
+	}
+
+	h2 := buildRequestHeaders("chrome_133", clientHeaders, http.MethodPost, Request{
+		Method:  http.MethodPost,
+		URL:     "https://api.example/submit",
+		Referer: "https://req.example/form",
+		Headers: map[string]string{"Referer": "https://explicit.example/step"},
+	}, FetchModeCORS)
+	if h2["referer"] != "https://explicit.example/step" {
+		t.Errorf("explicit Request.Headers Referer = %q, want https://explicit.example/step", h2["referer"])
 	}
 }
 
