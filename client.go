@@ -19,10 +19,15 @@ package unblock
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
@@ -38,8 +43,18 @@ const DefaultTimeout = 20 * time.Second
 // DefaultMaxBody caps how many body bytes are read (5 MiB).
 const DefaultMaxBody = 5 << 20
 
+const wafTextCap = 64 << 10
+
 // ErrNoBody is returned when a response carries no usable payload.
 var ErrNoBody = errors.New("unblock: empty body")
+
+// ErrDisallowedContentType is returned when Options.AllowedContentTypes rejects
+// the response's Content-Type header before reading the body.
+var ErrDisallowedContentType = errors.New("unblock: disallowed content-type")
+
+// ErrTooManyRedirects is returned when redirect hops exceed
+// Options.MaxRedirects.
+var ErrTooManyRedirects = errors.New("unblock: too many redirects")
 
 // Options configures a Client.
 type Options struct {
@@ -62,6 +77,13 @@ type Options struct {
 	// the value stays consistent with the profile's fingerprint.
 	Headers map[string]string
 
+	// AllowedContentTypes restricts response media types (e.g. "text/*",
+	// "application/json", "*+json"). Disallowed responses close the stream
+	// before reading the body and fail with ErrDisallowedContentType. On
+	// 202/403/405/429/503, text/html and text/plain are still read (capped at
+	// 64 KiB when not explicitly allowed) so WAF block pages can be classified.
+	AllowedContentTypes []string
+
 	// ForceHTTP1 disables HTTP/2 negotiation entirely. Useful for servers that
 	// tarpit or consistently reject h2.
 	ForceHTTP1 bool
@@ -81,6 +103,15 @@ type Options struct {
 	// hosts with self-signed certificates and for tests; it does not affect the
 	// fingerprint, only trust.
 	InsecureSkipVerify bool
+
+	// DisableRedirects returns 3xx responses directly without following
+	// Location.
+	DisableRedirects bool
+
+	// MaxRedirects caps how many redirect hops are followed when positive
+	// (ignored when DisableRedirects is true). Exceeding the cap fails with
+	// ErrTooManyRedirects.
+	MaxRedirects int
 
 	// Dialer opens every TCP connection, so its Control hook sees each resolved
 	// address, redirects included. Use it to refuse private networks when the URL
@@ -120,6 +151,8 @@ type Response struct {
 	Attempts int
 	// HTTP1 is true when the response came from the HTTP/1.1 fallback path.
 	HTTP1 bool
+	// Truncated is true when the response body exceeded MaxBody and was sliced.
+	Truncated bool
 	// Trail records each rung attempted when the response came from a Ladder.
 	// Direct Client calls leave it nil.
 	Trail []AttemptResult
@@ -167,6 +200,17 @@ func build(opts Options, forceH1 bool) (tlsclient.HttpClient, error) {
 	}
 	if opts.InsecureSkipVerify {
 		o = append(o, tlsclient.WithInsecureSkipVerify())
+	}
+	if opts.DisableRedirects {
+		o = append(o, tlsclient.WithNotFollowRedirects())
+	} else if opts.MaxRedirects > 0 {
+		maxHops := opts.MaxRedirects
+		o = append(o, tlsclient.WithCustomRedirectFunc(func(_ *fhttp.Request, via []*fhttp.Request) error {
+			if len(via) > maxHops {
+				return ErrTooManyRedirects
+			}
+			return nil
+		}))
 	}
 
 	if opts.Dialer != nil {
@@ -331,7 +375,11 @@ func (c *Client) attempt(ctx context.Context, method, url string, headers map[st
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, c.opts.MaxBody))
+	limit, err := checkContentType(method, resp.StatusCode, resp.Header.Get("content-type"), c.opts.AllowedContentTypes, c.opts.MaxBody)
+	if err != nil {
+		return nil, err
+	}
+	respBody, truncated, err := readBoundedBody(resp.Body, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +391,7 @@ func (c *Client) attempt(ctx context.Context, method, url string, headers map[st
 		Proto:      resp.Proto,
 		Attempts:   attempt,
 		HTTP1:      attempt == 2 || c.opts.ForceHTTP1,
+		Truncated:  truncated && limit == c.opts.MaxBody,
 	}
 	if resp.Request != nil && resp.Request.URL != nil {
 		out.FinalURL = resp.Request.URL.String()
@@ -365,10 +414,36 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 		req.Header.Set(k, v)
 	}
 	hc := &http.Client{Timeout: c.opts.Timeout}
-	if c.opts.Dialer != nil {
+	if c.opts.DisableRedirects {
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	} else if c.opts.MaxRedirects > 0 {
+		maxHops := c.opts.MaxRedirects
+		hc.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
+			if len(via) > maxHops {
+				return ErrTooManyRedirects
+			}
+			return nil
+		}
+	}
+	if c.opts.Dialer != nil || c.opts.ProxyURL != "" || c.opts.InsecureSkipVerify {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.DialContext = c.opts.Dialer.DialContext
-		transport.Proxy = nil
+		if c.opts.ProxyURL != "" {
+			pu, err := neturl.Parse(c.opts.ProxyURL)
+			if err != nil {
+				return nil, err
+			}
+			transport.Proxy = http.ProxyURL(pu)
+		} else {
+			transport.Proxy = nil
+		}
+		if c.opts.Dialer != nil {
+			transport.DialContext = c.opts.Dialer.DialContext
+		}
+		if c.opts.InsecureSkipVerify {
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		}
 		hc.Transport = transport
 		defer transport.CloseIdleConnections()
 	}
@@ -377,7 +452,11 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 		return nil, err
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, c.opts.MaxBody))
+	limit, err := checkContentType(method, resp.StatusCode, resp.Header.Get("Content-Type"), c.opts.AllowedContentTypes, c.opts.MaxBody)
+	if err != nil {
+		return nil, err
+	}
+	respBody, truncated, err := readBoundedBody(resp.Body, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +471,89 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 		FinalURL:   final,
 		Proto:      resp.Proto,
 		Attempts:   attempt,
+		Truncated:  truncated && limit == c.opts.MaxBody,
 	}, nil
+}
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, bool, error) {
+	if limit == math.MaxInt64 {
+		b, err := io.ReadAll(r)
+		return b, false, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(buf)) > limit {
+		return buf[:limit], true, nil
+	}
+	return buf, false, nil
+}
+
+func checkContentType(method string, status int, rawCT string, allowed []string, maxBody int64) (int64, error) {
+	if len(allowed) == 0 ||
+		method == http.MethodHead ||
+		status == http.StatusNoContent ||
+		status == http.StatusNotModified ||
+		(status >= 100 && status < 200) ||
+		(status >= 300 && status < 400) {
+		return maxBody, nil
+	}
+
+	mediaType := ""
+	if parsed, _, err := mime.ParseMediaType(rawCT); err == nil {
+		mediaType = strings.ToLower(strings.TrimSpace(parsed))
+	}
+	for _, pat := range allowed {
+		if matchMediaType(pat, mediaType) {
+			return maxBody, nil
+		}
+	}
+
+	// Preserve WAF block classification on JSON/API-restricted clients when an
+	// upstream WAF returns an HTML or plain-text challenge/block page.
+	if (status == http.StatusAccepted || status == http.StatusForbidden || status == http.StatusMethodNotAllowed ||
+		status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) &&
+		(mediaType == "text/html" || mediaType == "text/plain") {
+		if maxBody > wafTextCap {
+			return wafTextCap, nil
+		}
+		return maxBody, nil
+	}
+
+	if mediaType == "" {
+		return 0, fmt.Errorf("%w: %q", ErrDisallowedContentType, rawCT)
+	}
+	return 0, fmt.Errorf("%w: %s", ErrDisallowedContentType, mediaType)
+}
+
+func matchMediaType(pattern, mediaType string) bool {
+	if i := strings.IndexByte(pattern, ';'); i >= 0 {
+		pattern = pattern[:i]
+	}
+	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	if pattern == "" {
+		return false
+	}
+	if pattern == "*/*" {
+		return true
+	}
+	if mediaType == "" {
+		return false
+	}
+	if pattern == mediaType {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/*") {
+		return strings.HasPrefix(mediaType, pattern[:len(pattern)-1])
+	}
+	if strings.HasPrefix(pattern, "*+") {
+		return strings.HasSuffix(mediaType, pattern[1:])
+	}
+	if idx := strings.Index(pattern, "/*+"); idx > 0 {
+		return strings.HasPrefix(mediaType, pattern[:idx+1]) && strings.HasSuffix(mediaType, pattern[idx+2:])
+	}
+	return false
 }
 
 // isHTTP2Error detects failures typical of HTTP/2 negotiation.

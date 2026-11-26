@@ -2,9 +2,12 @@ package unblock
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,6 +51,10 @@ func TestGetRealServer(t *testing.T) {
 
 func TestMaxBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/exact" {
+			_, _ = w.Write([]byte(strings.Repeat("y", 100)))
+			return
+		}
 		_, _ = w.Write([]byte(strings.Repeat("x", 10_000)))
 	}))
 	defer srv.Close()
@@ -59,6 +66,17 @@ func TestMaxBody(t *testing.T) {
 	}
 	if len(resp.Body) != 100 {
 		t.Errorf("body = %d bytes, want 100", len(resp.Body))
+	}
+	if !resp.Truncated {
+		t.Error("Truncated = false, want true when body exceeds MaxBody")
+	}
+
+	exact, err := c.Get(context.Background(), srv.URL+"/exact")
+	if err != nil {
+		t.Fatalf("Get(/exact): %v", err)
+	}
+	if len(exact.Body) != 100 || exact.Truncated {
+		t.Errorf("exact MaxBody response: len=%d truncated=%t, want 100 and false", len(exact.Body), exact.Truncated)
 	}
 }
 
@@ -436,5 +454,132 @@ func TestHostOf(t *testing.T) {
 		if got := HostOf(in); got != want {
 			t.Errorf("HostOf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestMatchMediaTypePatterns(t *testing.T) {
+	cases := []struct {
+		pattern   string
+		mediaType string
+		want      bool
+	}{
+		{"application/json", "application/json", true},
+		{"text/*", "text/html", true},
+		{"text/*", "application/json", false},
+		{"*+json", "application/problem+json", true},
+		{"application/*+xml", "application/atom+xml", true},
+		{"application/*+xml", "text/xml", false},
+		{"*/*", "", true},
+		{"text/*", "", false},
+	}
+	for _, tc := range cases {
+		if got := matchMediaType(tc.pattern, tc.mediaType); got != tc.want {
+			t.Errorf("matchMediaType(%q, %q) = %t, want %t", tc.pattern, tc.mediaType, got, tc.want)
+		}
+	}
+}
+
+func TestAllowedContentTypesAndWAFException(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json":
+			w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/video":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("0123456789"))
+		case "/waf403":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Server", "cloudflare")
+			w.Header().Set("Cf-Ray", "abc-SIN")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<title>Attention Required! | Cloudflare</title><h2>Error 1020</h2>"))
+		}
+	}))
+	defer srv.Close()
+
+	c := New(Options{
+		Timeout:             5 * time.Second,
+		AllowedContentTypes: []string{"application/json", "*+json"},
+	})
+	ctx := context.Background()
+
+	okResp, err := c.Get(ctx, srv.URL+"/json")
+	if err != nil || string(okResp.Body) != `{"ok":true}` {
+		t.Fatalf("Get(/json) = %+v, %v", okResp, err)
+	}
+
+	if _, err := c.Get(ctx, srv.URL+"/video"); !errors.Is(err, ErrDisallowedContentType) {
+		t.Fatalf("Get(/video) err = %v, want ErrDisallowedContentType", err)
+	}
+
+	wafResp, err := c.Get(ctx, srv.URL+"/waf403")
+	if err != nil {
+		t.Fatalf("Get(/waf403): %v", err)
+	}
+	if b := wafResp.Blocked(); b == nil || b.Kind != "CF_BLOCK_1020" {
+		t.Fatalf("JSON-restricted client must still classify 403 HTML WAF block, got %+v", b)
+	}
+}
+
+func TestRedirectControls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step, _ := strconv.Atoi(r.URL.Query().Get("step"))
+		if step < 3 {
+			http.Redirect(w, r, "/hop?step="+strconv.Itoa(step+1), http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("final"))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+
+	noRedir := New(Options{Timeout: 5 * time.Second, DisableRedirects: true})
+	r0, err := noRedir.Get(ctx, srv.URL+"/hop?step=0")
+	if err != nil {
+		t.Fatalf("DisableRedirects Get: %v", err)
+	}
+	if r0.StatusCode != http.StatusFound || r0.Get("Location") != "/hop?step=1" {
+		t.Fatalf("DisableRedirects = %d Location=%q, want 302 /hop?step=1", r0.StatusCode, r0.Get("Location"))
+	}
+
+	cap2 := New(Options{Timeout: 5 * time.Second, MaxRedirects: 2})
+	if _, err := cap2.Get(ctx, srv.URL+"/hop?step=0"); !errors.Is(err, ErrTooManyRedirects) {
+		t.Fatalf("3-hop chain with MaxRedirects=2 err = %v, want ErrTooManyRedirects", err)
+	}
+	r2, err := cap2.Get(ctx, srv.URL+"/hop?step=1")
+	if err != nil || string(r2.Body) != "final" {
+		t.Fatalf("2-hop chain with MaxRedirects=2 = %+v, %v; want final", r2, err)
+	}
+}
+
+func TestStdAttemptParityWithProxyTLSAndRedirects(t *testing.T) {
+	proxy := newCountingProxy(t)
+	var hits atomic.Int32
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/done", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("std-ok"))
+	}))
+	defer target.Close()
+
+	c := &Client{
+		opts: Options{
+			Timeout:            5 * time.Second,
+			MaxBody:            DefaultMaxBody,
+			ProxyURL:           proxy.proxyURL(t),
+			InsecureSkipVerify: true,
+			MaxRedirects:       1,
+		},
+	}
+	resp, err := c.DoRequest(context.Background(), Request{URL: target.URL + "/start"})
+	if err != nil || string(resp.Body) != "std-ok" {
+		t.Fatalf("stdAttempt = %+v, %v", resp, err)
+	}
+	if atomic.LoadInt32(&proxy.tunnels) == 0 || hits.Load() != 2 {
+		t.Fatalf("proxy tunnels = %d, target hits = %d; want >0 and 2", proxy.tunnels, hits.Load())
 	}
 }
