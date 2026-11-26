@@ -1,43 +1,84 @@
 package unblock
 
 import (
+	"errors"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
-var errCodeRe = regexp.MustCompile(`Error[ ]?(\d{4})`)
+// MaxRetryAfter caps upstream Retry-After headers so a malformed or hostile
+// value cannot park a host indefinitely.
+const MaxRetryAfter = 24 * time.Hour
 
-// Block describes a single blocking event.
+// Cloudflare emits 1xxx codes either as plain-text edge bodies ("error code:
+// 1015") or inside HTML error headings ("<h2>Error 1020</h2>"). Requiring
+// explicit "error code:" or HTML/block markers keeps origin JSON errors behind
+// Cloudflare CDN (e.g. `{"message":"error 2026-11-26..."}`) from matching.
+var (
+	cfPlainCodeRe = regexp.MustCompile(`(?i)\berror[ ]+code:[ ]*(1\d{3})\b`)
+	cfHTMLCodeRe  = regexp.MustCompile(`\bError[ ]?(1\d{3})\b`)
+)
+
+// Block describes a single WAF or anti-bot blocking event.
 type Block struct {
 	// Kind is the category: CF_CHALLENGE, CF_BLOCK_1009, CF_BLOCK_1010,
-	// CF_BLOCK_1015, CF_BLOCK_1020, CF_BLOCK_GENERIC, WAF_GENERIC.
+	// CF_BLOCK_1015, CF_BLOCK_1020, CF_BLOCK_GENERIC, WAF_CHALLENGE,
+	// WAF_RATE_LIMIT, or WAF_GENERIC.
 	Kind string `json:"kind"`
-	// Code is the Cloudflare error code when present (e.g. "1020").
+	// Provider identifies the WAF vendor when known (e.g. "cloudflare",
+	// "sucuri", "akamai", "datadome", "imperva", "aws-waf", "vercel",
+	// "perimeterx").
+	Provider string `json:"provider,omitempty"`
+	// Code is the vendor error code when present (e.g. "1020").
 	Code string `json:"code,omitempty"`
 	// RayID helps when contacting WAF support or the site owner.
 	RayID string `json:"ray_id,omitempty"`
 	// Server is the value of the Server header.
 	Server string `json:"server,omitempty"`
+	// RetryAfter is the parsed Retry-After duration when the response carries a
+	// positive value, capped at MaxRetryAfter.
+	RetryAfter time.Duration `json:"retry_after,omitempty"`
 	// Hint suggests the next action.
 	Hint string `json:"hint,omitempty"`
 }
 
 // Challenge reports whether this block can be resolved by a browser that
 // executes JavaScript (FlareSolverr, go-rod, or the end user's browser).
-func (b *Block) Challenge() bool { return b != nil && b.Kind == "CF_CHALLENGE" }
+func (b *Block) Challenge() bool {
+	return b != nil && (b.Kind == "CF_CHALLENGE" || b.Kind == "WAF_CHALLENGE")
+}
+
+// RateLimited reports whether this block is a rate limit where immediate
+// retries from the same IP tend to extend the block.
+func (b *Block) RateLimited() bool {
+	return b != nil && (b.Kind == "CF_BLOCK_1015" || b.Kind == "WAF_RATE_LIMIT")
+}
+
+// ipBoundBlock reports whether switching TLS profiles or HTTP versions on the
+// same client IP cannot resolve the block (country block or rate limit).
+// Challenges and signature/firewall blocks remain retryable across protocols
+// because HTTP/2-scoped WAF rules frequently let HTTP/3 or HTTP/1.1 pass.
+func (b *Block) ipBoundBlock() bool {
+	return b != nil && (b.Kind == "CF_BLOCK_1009" || b.RateLimited())
+}
 
 // Classify inspects a response and reports whether it is a WAF/anti-bot block.
 // It returns nil when the response is not a block.
-//
-// Four different situations hide behind HTTP 403, and each needs a different
-// response — never treat them as one case.
 func Classify(r *Response) *Block {
+	return classifyAt(r, time.Now())
+}
+
+func classifyAt(r *Response, now time.Time) *Block {
 	if r == nil {
 		return nil
 	}
 	h := r.Header
 	server := h.Get("server")
 	ray := h.Get("cf-ray")
+	retryAfter := parseRetryAfter(h.Get("retry-after"), now)
 	isCF := strings.EqualFold(server, "cloudflare") || ray != ""
 
 	body := string(r.Body)
@@ -45,7 +86,7 @@ func Classify(r *Response) *Block {
 		body = body[:8000]
 	}
 
-	if isCF && (r.StatusCode == 403 || r.StatusCode == 503) {
+	if isCF && (r.StatusCode == 403 || r.StatusCode == 429 || r.StatusCode == 503) {
 		challenge := strings.EqualFold(h.Get("cf-mitigated"), "challenge") ||
 			containsFold(body, "_cf_chl_opt") ||
 			containsFold(body, "__cf_chl") ||
@@ -53,57 +94,191 @@ func Classify(r *Response) *Block {
 			containsFold(body, "cf-challenge")
 		if challenge {
 			return &Block{
-				Kind:   "CF_CHALLENGE",
-				RayID:  ray,
-				Server: server,
-				Hint:   "managed challenge: needs a browser that executes JS (FlareSolverr / go-rod), or verification through the user's own browser",
+				Kind:       "CF_CHALLENGE",
+				Provider:   "cloudflare",
+				RayID:      ray,
+				Server:     server,
+				RetryAfter: retryAfter,
+				Hint:       "managed challenge: needs a browser that executes JS (FlareSolverr / go-rod), or verification through the user's own browser",
 			}
 		}
 
-		blockedPage := containsFold(body, "Attention Required") ||
+		rateLimited := containsFold(body, "you are being rate limited")
+		blockedPage := rateLimited ||
+			containsFold(body, "Attention Required") ||
 			containsFold(body, "you have been blocked") ||
 			containsFold(body, "cf-error-details") ||
 			containsFold(body, "Access denied")
 		code := ""
-		if m := errCodeRe.FindStringSubmatch(body); len(m) == 2 {
+		if m := cfPlainCodeRe.FindStringSubmatch(body); len(m) == 2 {
 			code = m[1]
+		} else if blockedPage || containsFold(body, ">error") {
+			if m := cfHTMLCodeRe.FindStringSubmatch(body); len(m) == 2 {
+				code = m[1]
+			}
+		}
+		if code == "" && (rateLimited || (r.StatusCode == 429 && blockedPage)) {
+			code = "1015"
 		}
 		if blockedPage || code != "" {
 			return &Block{
-				Kind:   "CF_BLOCK_" + orDefault(code, "GENERIC"),
-				Code:   code,
-				RayID:  ray,
-				Server: server,
-				Hint:   cfHint(code),
-			}
-		}
-
-		// Cloudflare answered 403/503 without a body. Normal for HEAD requests
-		// and for stripped responses: every other marker lives in the body, so
-		// without this the block would be missed entirely.
-		if len(strings.TrimSpace(body)) < 32 {
-			return &Block{
-				Kind:   "CF_BLOCK_GENERIC",
-				RayID:  ray,
-				Server: server,
-				Hint:   "empty body (HEAD or stripped response): retry with GET to tell a challenge from a block",
+				Kind:       "CF_BLOCK_" + orDefault(code, "GENERIC"),
+				Provider:   "cloudflare",
+				Code:       code,
+				RayID:      ray,
+				Server:     server,
+				RetryAfter: retryAfter,
+				Hint:       cfHint(code),
 			}
 		}
 	}
 
-	// Third-party WAFs.
-	if r.StatusCode == 403 || r.StatusCode == 429 {
-		for _, k := range []string{"x-sucuri-id", "x-akamai-request-id", "x-datadome", "x-iinfo"} {
-			if h.Get(k) != "" {
+	// AWS WAF Challenge and Captcha actions use 202 and 405 in addition to
+	// 403/429/503; non-blocking actions ("allow", "count") mean the origin
+	// answered and must not be classified as WAF blocks.
+	switch strings.ToLower(strings.TrimSpace(h.Get("x-amzn-waf-action"))) {
+	case "challenge", "captcha":
+		return &Block{
+			Kind:       "WAF_CHALLENGE",
+			Provider:   "aws-waf",
+			Server:     server,
+			RetryAfter: retryAfter,
+			Hint:       "managed challenge: needs a browser that executes JS, or verification through the user's own browser",
+		}
+	case "block":
+		return thirdPartyBlock("aws-waf", r.StatusCode, server, retryAfter)
+	}
+
+	if r.StatusCode == 403 || r.StatusCode == 429 || r.StatusCode == 503 {
+		if vm := strings.ToLower(strings.TrimSpace(h.Get("x-vercel-mitigated"))); vm != "" {
+			if vm == "challenge" {
 				return &Block{
-					Kind:   "WAF_GENERIC",
-					Server: server,
-					Hint:   "third-party WAF rejected the request; needs a residential proxy or a real browser",
+					Kind:       "WAF_CHALLENGE",
+					Provider:   "vercel",
+					Server:     server,
+					RetryAfter: retryAfter,
+					Hint:       "managed challenge: needs a browser that executes JS, or verification through the user's own browser",
 				}
+			}
+			return thirdPartyBlock("vercel", r.StatusCode, server, retryAfter)
+		}
+
+		for _, m := range []struct {
+			header   string
+			provider string
+		}{
+			{"x-sucuri-id", "sucuri"},
+			{"x-sucuri-block", "sucuri"},
+			{"x-akamai-request-id", "akamai"},
+			{"x-datadome", "datadome"},
+			{"x-iinfo", "imperva"},
+			{"x-px-blocked", "perimeterx"},
+		} {
+			if h.Get(m.header) != "" {
+				if m.provider == "datadome" && containsFold(body, "captcha-delivery.com") {
+					return &Block{
+						Kind:       "WAF_CHALLENGE",
+						Provider:   "datadome",
+						Server:     server,
+						RetryAfter: retryAfter,
+						Hint:       "managed challenge: needs a browser that executes JS, or verification through the user's own browser",
+					}
+				}
+				return thirdPartyBlock(m.provider, r.StatusCode, server, retryAfter)
+			}
+		}
+
+		if containsFold(body, "_pxCaptcha") || containsFold(body, "px-captcha") {
+			return &Block{
+				Kind:       "WAF_CHALLENGE",
+				Provider:   "perimeterx",
+				Server:     server,
+				RetryAfter: retryAfter,
+				Hint:       "managed challenge: needs a browser that executes JS, or verification through the user's own browser",
+			}
+		}
+	}
+
+	// Check Cloudflare bodyless fallbacks after explicit third-party WAF headers
+	// so origins behind Cloudflare CDN (e.g. Vercel challenge with an empty body)
+	// keep their specific provider classification.
+	if isCF && (r.StatusCode == 403 || r.StatusCode == 429 || r.StatusCode == 503) {
+		trimmed := strings.TrimSpace(body)
+		// On 429, require an empty body so short JSON quota errors from an origin
+		// behind Cloudflare CDN (e.g. `{"error":"too many requests"}`) stay nil.
+		if r.StatusCode == 429 && trimmed == "" {
+			return &Block{
+				Kind:       "CF_BLOCK_1015",
+				Provider:   "cloudflare",
+				Code:       "1015",
+				RayID:      ray,
+				Server:     server,
+				RetryAfter: retryAfter,
+				Hint:       cfHint("1015"),
+			}
+		}
+		if (r.StatusCode == 403 || r.StatusCode == 503) && len(trimmed) < 32 {
+			return &Block{
+				Kind:       "CF_BLOCK_GENERIC",
+				Provider:   "cloudflare",
+				RayID:      ray,
+				Server:     server,
+				RetryAfter: retryAfter,
+				Hint:       "empty body (HEAD or stripped response): retry with GET to tell a challenge from a block",
 			}
 		}
 	}
 	return nil
+}
+
+func thirdPartyBlock(provider string, status int, server string, retryAfter time.Duration) *Block {
+	if status == 429 {
+		return &Block{
+			Kind:       "WAF_RATE_LIMIT",
+			Provider:   provider,
+			Server:     server,
+			RetryAfter: retryAfter,
+			Hint:       "rate limited by WAF: add a per-host cooldown",
+		}
+	}
+	return &Block{
+		Kind:       "WAF_GENERIC",
+		Provider:   provider,
+		Server:     server,
+		RetryAfter: retryAfter,
+		Hint:       "third-party WAF rejected the request; needs a residential proxy or a real browser",
+	}
+}
+
+// parseRetryAfter parses RFC 9110 Retry-After values (delay-seconds or
+// HTTP-date) and clamps positive results to MaxRetryAfter.
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	// Compare in seconds before multiplying so large integers cannot overflow
+	// time.Duration; positive integers exceeding int64 clamp to MaxRetryAfter.
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil || (errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-")) {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > int64(MaxRetryAfter/time.Second) {
+			return MaxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > MaxRetryAfter {
+			return MaxRetryAfter
+		}
+		return d
+	}
+	return 0
 }
 
 func cfHint(code string) string {

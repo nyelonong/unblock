@@ -117,57 +117,158 @@ func TestProtocolRacingOption(t *testing.T) {
 }
 
 func TestClassify(t *testing.T) {
+	fixedNow := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+
 	cases := []struct {
-		name     string
-		status   int
-		header   map[string]string
-		body     string
-		wantKind string
-		wantCode string
+		name         string
+		status       int
+		header       map[string]string
+		body         string
+		wantKind     string
+		wantProvider string
+		wantCode     string
+		wantRetry    time.Duration
 	}{
 		{
-			name:     "challenge via cf-mitigated header",
-			status:   403,
-			header:   map[string]string{"server": "cloudflare", "cf-mitigated": "challenge", "cf-ray": "abc-JKT"},
-			body:     "<html>checking your browser</html>",
-			wantKind: "CF_CHALLENGE",
+			name:         "challenge via cf-mitigated header",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare", "cf-mitigated": "challenge", "cf-ray": "abc-JKT"},
+			body:         "<html>checking your browser</html>",
+			wantKind:     "CF_CHALLENGE",
+			wantProvider: "cloudflare",
 		},
 		{
-			name:     "challenge via body marker",
-			status:   503,
-			header:   map[string]string{"server": "cloudflare"},
-			body:     `<script>window._cf_chl_opt={}</script>`,
-			wantKind: "CF_CHALLENGE",
+			name:         "challenge via body marker",
+			status:       503,
+			header:       map[string]string{"server": "cloudflare"},
+			body:         `<script>window._cf_chl_opt={}</script>`,
+			wantKind:     "CF_CHALLENGE",
+			wantProvider: "cloudflare",
 		},
 		{
-			name:     "firewall rule 1020",
-			status:   403,
+			name:         "firewall rule 1020",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "abc"},
+			body:         "<title>Attention Required! | Cloudflare</title><h2>Error 1020</h2>",
+			wantKind:     "CF_BLOCK_1020",
+			wantProvider: "cloudflare",
+			wantCode:     "1020",
+		},
+		{
+			name:         "browser signature banned 1010",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare"},
+			body:         "<h2>Error 1010</h2>Access denied",
+			wantKind:     "CF_BLOCK_1010",
+			wantProvider: "cloudflare",
+			wantCode:     "1010",
+		},
+		{
+			name:         "cloudflare 429 plain text error code 1015 with retry-after seconds",
+			status:       429,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "abc", "retry-after": "45"},
+			body:         "error code: 1015",
+			wantKind:     "CF_BLOCK_1015",
+			wantProvider: "cloudflare",
+			wantCode:     "1015",
+			wantRetry:    45 * time.Second,
+		},
+		{
+			name:         "cloudflare 429 rate limited prose with http-date retry-after",
+			status:       429,
+			header:       map[string]string{"server": "cloudflare", "retry-after": "Thu, 26 Nov 2026 12:02:00 GMT"},
+			body:         "<html>You are being rate limited</html>",
+			wantKind:     "CF_BLOCK_1015",
+			wantProvider: "cloudflare",
+			wantCode:     "1015",
+			wantRetry:    2 * time.Minute,
+		},
+		{
+			name:         "cloudflare 429 empty body",
+			status:       429,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "abc"},
+			body:         "",
+			wantKind:     "CF_BLOCK_1015",
+			wantProvider: "cloudflare",
+			wantCode:     "1015",
+		},
+		{
+			name:     "origin 429 JSON behind cloudflare is not a waf block",
+			status:   429,
 			header:   map[string]string{"server": "cloudflare", "cf-ray": "abc"},
-			body:     "<title>Attention Required! | Cloudflare</title><h2>Error 1020</h2>",
-			wantKind: "CF_BLOCK_1020",
-			wantCode: "1020",
+			body:     `{"error":"too many requests"}`,
+			wantKind: "",
 		},
 		{
-			name:     "browser signature banned 1010",
-			status:   403,
-			header:   map[string]string{"server": "cloudflare"},
-			body:     "<h2>Error 1010</h2>Access denied",
-			wantKind: "CF_BLOCK_1010",
-			wantCode: "1010",
+			name:     "origin 429 JSON with timestamp or numeric error behind cloudflare is not a waf block",
+			status:   429,
+			header:   map[string]string{"server": "cloudflare", "cf-ray": "abc"},
+			body:     `{"message":"error 2026-11-26T12:00:00Z: Error 1001 quota exceeded, error code: 4290"}`,
+			wantKind: "",
 		},
 		{
-			name:     "block without an error code",
-			status:   403,
-			header:   map[string]string{"server": "cloudflare", "cf-ray": "x"},
-			body:     "<title>Attention Required! | Cloudflare</title>",
-			wantKind: "CF_BLOCK_GENERIC",
+			name:         "block without an error code",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "x"},
+			body:         "<title>Attention Required! | Cloudflare</title>",
+			wantKind:     "CF_BLOCK_GENERIC",
+			wantProvider: "cloudflare",
 		},
 		{
-			name:     "sucuri waf",
+			name:         "sucuri waf",
+			status:       403,
+			header:       map[string]string{"x-sucuri-id": "1234"},
+			body:         "blocked",
+			wantKind:     "WAF_GENERIC",
+			wantProvider: "sucuri",
+		},
+		{
+			name:         "vercel challenge",
+			status:       403,
+			header:       map[string]string{"x-vercel-mitigated": "challenge"},
+			body:         "",
+			wantKind:     "WAF_CHALLENGE",
+			wantProvider: "vercel",
+		},
+		{
+			name:         "vercel challenge behind cloudflare cdn with empty body",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "abc", "x-vercel-mitigated": "challenge"},
+			body:         "",
+			wantKind:     "WAF_CHALLENGE",
+			wantProvider: "vercel",
+		},
+		{
+			name:         "aws waf captcha on 405",
+			status:       405,
+			header:       map[string]string{"x-amzn-waf-action": "captcha"},
+			body:         "",
+			wantKind:     "WAF_CHALLENGE",
+			wantProvider: "aws-waf",
+		},
+		{
+			name:     "aws waf allow header is not a block",
 			status:   403,
-			header:   map[string]string{"x-sucuri-id": "1234"},
-			body:     "blocked",
-			wantKind: "WAF_GENERIC",
+			header:   map[string]string{"x-amzn-waf-action": "allow"},
+			body:     "forbidden",
+			wantKind: "",
+		},
+		{
+			name:         "datadome 429 rate limit with huge retry-after clamped",
+			status:       429,
+			header:       map[string]string{"x-datadome": "protected", "retry-after": "999999999999999999"},
+			body:         "rate limit",
+			wantKind:     "WAF_RATE_LIMIT",
+			wantProvider: "datadome",
+			wantRetry:    MaxRetryAfter,
+		},
+		{
+			name:         "perimeterx challenge body",
+			status:       403,
+			header:       map[string]string{},
+			body:         `<div id="px-captcha"></div>`,
+			wantKind:     "WAF_CHALLENGE",
+			wantProvider: "perimeterx",
 		},
 		{
 			name:     "plain 403 from the origin",
@@ -177,11 +278,12 @@ func TestClassify(t *testing.T) {
 			wantKind: "",
 		},
 		{
-			name:     "403 without a body (HEAD)",
-			status:   403,
-			header:   map[string]string{"server": "cloudflare", "cf-ray": "abc"},
-			body:     "",
-			wantKind: "CF_BLOCK_GENERIC",
+			name:         "403 without a body (HEAD)",
+			status:       403,
+			header:       map[string]string{"server": "cloudflare", "cf-ray": "abc"},
+			body:         "",
+			wantKind:     "CF_BLOCK_GENERIC",
+			wantProvider: "cloudflare",
 		},
 		{
 			name:     "404 is not a block",
@@ -206,7 +308,7 @@ func TestClassify(t *testing.T) {
 				h.Set(k, v)
 			}
 			r := &Response{StatusCode: tc.status, Header: h, Body: []byte(tc.body)}
-			got := Classify(r)
+			got := classifyAt(r, fixedNow)
 			if tc.wantKind == "" {
 				if got != nil {
 					t.Fatalf("Classify = %+v, want nil", got)
@@ -219,8 +321,14 @@ func TestClassify(t *testing.T) {
 			if got.Kind != tc.wantKind {
 				t.Errorf("kind = %s, want %s", got.Kind, tc.wantKind)
 			}
+			if got.Provider != tc.wantProvider {
+				t.Errorf("provider = %s, want %s", got.Provider, tc.wantProvider)
+			}
 			if got.Code != tc.wantCode {
 				t.Errorf("code = %s, want %s", got.Code, tc.wantCode)
+			}
+			if got.RetryAfter != tc.wantRetry {
+				t.Errorf("retryAfter = %s, want %s", got.RetryAfter, tc.wantRetry)
 			}
 			if got.Hint == "" {
 				t.Error("a block must carry a hint")
@@ -229,21 +337,45 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestChallenge(t *testing.T) {
+func TestChallengeAndRateLimited(t *testing.T) {
 	if !(&Block{Kind: "CF_CHALLENGE"}).Challenge() {
 		t.Error("CF_CHALLENGE should report Challenge() = true")
+	}
+	if !(&Block{Kind: "WAF_CHALLENGE"}).Challenge() {
+		t.Error("WAF_CHALLENGE should report Challenge() = true")
 	}
 	if (&Block{Kind: "CF_BLOCK_1020"}).Challenge() {
 		t.Error("CF_BLOCK_1020 is not a challenge a browser can resolve")
 	}
+	if !(&Block{Kind: "CF_BLOCK_1015"}).RateLimited() || !(&Block{Kind: "WAF_RATE_LIMIT"}).RateLimited() {
+		t.Error("1015 and WAF_RATE_LIMIT should report RateLimited() = true")
+	}
+	if (&Block{Kind: "CF_BLOCK_1020"}).RateLimited() {
+		t.Error("CF_BLOCK_1020 should not report RateLimited() = true")
+	}
 	var b *Block
-	if b.Challenge() {
+	if b.Challenge() || b.RateLimited() {
 		t.Error("a nil Block must not panic and must return false")
 	}
 }
 
+func TestParseRetryAfterEdgeCases(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	for _, in := range []string{"", "0", "-5", "-9999999999999999999999999", "not-a-date", "Thu, 26 Nov 2026 11:59:00 GMT"} {
+		if got := parseRetryAfter(in, now); got != 0 {
+			t.Errorf("parseRetryAfter(%q) = %s, want 0", in, got)
+		}
+	}
+	if got := parseRetryAfter("9999999999999999999999999", now); got != MaxRetryAfter {
+		t.Errorf("25-digit Retry-After = %s, want %s", got, MaxRetryAfter)
+	}
+}
+
 func TestCooldown(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	cd := NewCooldown(50 * time.Millisecond)
+	cd.now = func() time.Time { return now }
+
 	if !cd.Allow("example.id") {
 		t.Fatal("a new host should be allowed")
 	}
@@ -251,8 +383,8 @@ func TestCooldown(t *testing.T) {
 	if cd.Allow("example.id") {
 		t.Error("a marked host should be denied")
 	}
-	if cd.Remaining("example.id") <= 0 {
-		t.Error("Remaining should be positive")
+	if cd.Remaining("example.id") != 50*time.Millisecond {
+		t.Errorf("Remaining = %s, want 50ms", cd.Remaining("example.id"))
 	}
 	if !cd.Allow("other.id") {
 		t.Error("other hosts must not be affected")
@@ -262,11 +394,35 @@ func TestCooldown(t *testing.T) {
 		t.Error("after Reset the host should be allowed again")
 	}
 
-	cd2 := NewCooldown(10 * time.Millisecond)
-	cd2.Mark("x.id")
-	time.Sleep(20 * time.Millisecond)
-	if !cd2.Allow("x.id") {
+	cd.MarkFor("custom.id", 2*time.Minute)
+	if cd.Remaining("custom.id") != 2*time.Minute {
+		t.Errorf("MarkFor Remaining = %s, want 2m", cd.Remaining("custom.id"))
+	}
+	now = now.Add(2*time.Minute + time.Millisecond)
+	if !cd.Allow("custom.id") {
 		t.Error("the cooldown should have expired")
+	}
+}
+
+func TestCooldownBoundedEviction(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	cd := NewCooldown(time.Hour)
+	cd.now = func() time.Time { return now }
+
+	cd.MarkFor("earliest.test", time.Minute)
+	for i := 1; i < maxCooldownEntries; i++ {
+		cd.MarkFor("host-"+strings.Repeat("a", i%5)+string(rune('0'+i%10))+time.Duration(i).String(), 2*time.Hour)
+	}
+	cd.MarkFor("overflow.test", 2*time.Hour)
+
+	cd.mu.Lock()
+	n := len(cd.until)
+	cd.mu.Unlock()
+	if n > maxCooldownEntries {
+		t.Fatalf("entries = %d, want <= %d", n, maxCooldownEntries)
+	}
+	if !cd.Allow("earliest.test") {
+		t.Error("earliest-expiring host should have been evicted at capacity")
 	}
 }
 
