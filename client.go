@@ -64,6 +64,11 @@ type Options struct {
 	// See profiles.MappedTLSClients for the full list.
 	Profile string
 
+	// Platform selects the OS identity used in User-Agent and Sec-CH-UA-Platform
+	// (PlatformWindows, PlatformLinux, PlatformMacOS, or PlatformAuto to match
+	// runtime.GOOS). Empty defaults to PlatformWindows.
+	Platform string
+
 	// ProxyURL is optional: "http://127.0.0.1:8080" or "socks5://10.0.0.2:1080".
 	ProxyURL string
 
@@ -305,7 +310,7 @@ func (c *Client) DoRequest(ctx context.Context, r Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	reqHeaders := buildRequestHeaders(c.opts.Profile, c.opts.Headers, method, r, mode)
+	reqHeaders := buildRequestHeaders(c.opts.Profile, c.opts.Platform, c.opts.Headers, method, r, mode)
 
 	if c.opts.ForceHTTP1 {
 		return c.attempt(ctx, method, r.URL, reqHeaders, r.Body, c.clientFor(true), 1)
@@ -439,6 +444,12 @@ func (c *Client) attempt(ctx context.Context, method, url string, headers map[st
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
+	}
+	if order := headerOrder(c.opts.Profile); len(order) > 0 {
+		req.Header[fhttp.HeaderOrderKey] = order
+	}
+	if porder := pseudoHeaderOrder(c.opts.Profile); len(porder) > 0 {
+		req.Header[fhttp.PHeaderOrderKey] = porder
 	}
 	resp, err := client.Do(req)
 	if err != nil {

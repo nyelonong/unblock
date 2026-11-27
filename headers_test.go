@@ -1,9 +1,15 @@
 package unblock
 
 import (
+	"bufio"
+	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bogdanfinn/tls-client/profiles"
 )
@@ -99,7 +105,7 @@ func TestBuildRequestHeadersOverridesAndRefererPrecedence(t *testing.T) {
 		"Referer":         "https://base.example/home",
 	}
 
-	h := buildRequestHeaders("chrome_133", clientHeaders, http.MethodPost, Request{
+	h := buildRequestHeaders("chrome_133", "", clientHeaders, http.MethodPost, Request{
 		Method:  http.MethodPost,
 		URL:     "https://api.example/submit",
 		Referer: "https://req.example/form",
@@ -117,7 +123,7 @@ func TestBuildRequestHeadersOverridesAndRefererPrecedence(t *testing.T) {
 		t.Errorf("origin/site = %q / %q", h["origin"], h["sec-fetch-site"])
 	}
 
-	h2 := buildRequestHeaders("chrome_133", clientHeaders, http.MethodPost, Request{
+	h2 := buildRequestHeaders("chrome_133", "", clientHeaders, http.MethodPost, Request{
 		Method:  http.MethodPost,
 		URL:     "https://api.example/submit",
 		Referer: "https://req.example/form",
@@ -157,7 +163,7 @@ func TestBuildRequestHeadersNavigateVsCORS(t *testing.T) {
 	if err != nil || navMode != FetchModeNavigate {
 		t.Fatalf("resolveFetchMode(GET) = %q, %v; want %q", navMode, err, FetchModeNavigate)
 	}
-	nav := buildRequestHeaders("chrome_133", nil, http.MethodGet, navReq, navMode)
+	nav := buildRequestHeaders("chrome_133", "", nil, http.MethodGet, navReq, navMode)
 	if nav["sec-fetch-dest"] != "document" || nav["sec-fetch-mode"] != "navigate" || nav["sec-fetch-site"] != "none" {
 		t.Errorf("navigate sec-fetch = %v", nav)
 	}
@@ -176,7 +182,7 @@ func TestBuildRequestHeadersNavigateVsCORS(t *testing.T) {
 	if err != nil || corsMode != FetchModeCORS {
 		t.Fatalf("resolveFetchMode(POST) = %q, %v; want %q", corsMode, err, FetchModeCORS)
 	}
-	cors := buildRequestHeaders("chrome_133", map[string]string{"x-client": "base"}, http.MethodPost, postReq, corsMode)
+	cors := buildRequestHeaders("chrome_133", "", map[string]string{"x-client": "base"}, http.MethodPost, postReq, corsMode)
 	if cors["accept"] != "*/*" || cors["sec-fetch-dest"] != "empty" || cors["sec-fetch-mode"] != "cors" {
 		t.Errorf("cors headers = %v", cors)
 	}
@@ -200,7 +206,7 @@ func TestBuildRequestHeadersNavigateVsCORS(t *testing.T) {
 		FetchMode: FetchModeCORS,
 		Headers:   map[string]string{"X-Client": "per-req"},
 	}
-	cross := buildRequestHeaders("chrome_133", map[string]string{"x-client": "base"}, http.MethodGet, crossGet, FetchModeCORS)
+	cross := buildRequestHeaders("chrome_133", "", map[string]string{"x-client": "base"}, http.MethodGet, crossGet, FetchModeCORS)
 	if cross["sec-fetch-site"] != "cross-site" || cross["origin"] != "https://app.example.com" {
 		t.Errorf("cross-origin GET cors = site %q, origin %q", cross["sec-fetch-site"], cross["origin"])
 	}
@@ -213,12 +219,186 @@ func TestBuildRequestHeadersNavigateVsCORS(t *testing.T) {
 		URL:     "https://[::1]:443/rpc",
 		Referer: "https://[::1]/app",
 	}
-	v6 := buildRequestHeaders("chrome_133", nil, http.MethodPost, v6Req, FetchModeCORS)
+	v6 := buildRequestHeaders("chrome_133", "", nil, http.MethodPost, v6Req, FetchModeCORS)
 	if v6["sec-fetch-site"] != "same-origin" || v6["origin"] != "https://[::1]" {
 		t.Errorf("IPv6 origin = site %q, origin %q", v6["sec-fetch-site"], v6["origin"])
 	}
 
 	if _, err := resolveFetchMode(http.MethodGet, Request{FetchMode: "bogus"}); err == nil {
 		t.Error("want error on unsupported FetchMode")
+	}
+}
+
+func captureWireHeaderOrder(t *testing.T, profile string) []string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	type result struct {
+		headers []string
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+		defer conn.Close()
+
+		r := bufio.NewReader(conn)
+		if _, err := r.ReadString('\n'); err != nil { // request line
+			ch <- result{err: err}
+			return
+		}
+		var names []string
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				ch <- result{err: err}
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			if idx := strings.IndexByte(line, ':'); idx > 0 {
+				names = append(names, strings.ToLower(strings.TrimSpace(line[:idx])))
+			}
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+		ch <- result{headers: names}
+	}()
+
+	c := New(Options{Profile: profile, ForceHTTP1: true, Timeout: 5 * time.Second})
+	resp, err := c.Get(context.Background(), "http://"+ln.Addr().String()+"/test")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("Get(%s) = %+v, %v", profile, resp, err)
+	}
+	res := <-ch
+	if res.err != nil {
+		t.Fatalf("wire server(%s): %v", profile, res.err)
+	}
+	return res.headers
+}
+
+func assertOrderBefore(t *testing.T, headers []string, sequence ...string) {
+	t.Helper()
+	pos := make(map[string]int, len(headers))
+	for i, h := range headers {
+		if _, exists := pos[h]; !exists {
+			pos[h] = i
+		}
+	}
+	for i := 0; i < len(sequence); i++ {
+		p, ok := pos[sequence[i]]
+		if !ok {
+			t.Fatalf("header %q missing from wire headers %v", sequence[i], headers)
+		}
+		if i > 0 {
+			prev := sequence[i-1]
+			if pos[prev] >= p {
+				t.Errorf("wire order %q (idx %d) should precede %q (idx %d); got %v", prev, pos[prev], sequence[i], p, headers)
+			}
+		}
+	}
+}
+
+func TestHeaderOrderOnWire(t *testing.T) {
+	chromeHeaders := captureWireHeaderOrder(t, "chrome_133")
+	assertOrderBefore(t, chromeHeaders,
+		"sec-ch-ua", "user-agent", "accept", "sec-fetch-site", "sec-fetch-dest", "accept-language",
+	)
+	for _, h := range chromeHeaders {
+		if h == "header-order:" || h == "pheader-order:" {
+			t.Fatalf("magic fhttp order key %q leaked onto the wire: %v", h, chromeHeaders)
+		}
+	}
+
+	firefoxHeaders := captureWireHeaderOrder(t, "firefox_123")
+	assertOrderBefore(t, firefoxHeaders,
+		"user-agent", "accept", "accept-language", "sec-fetch-dest",
+	)
+}
+
+func TestPseudoHeaderOrderByFamily(t *testing.T) {
+	chrome := pseudoHeaderOrder("chrome_133")
+	firefox := pseudoHeaderOrder("firefox_123")
+	safari := pseudoHeaderOrder("safari_16_0")
+
+	if len(chrome) == 0 || len(firefox) == 0 || len(safari) == 0 {
+		t.Fatalf("pseudo-header orders must be non-empty: chrome=%v firefox=%v safari=%v", chrome, firefox, safari)
+	}
+	if strings.Join(chrome, ",") == strings.Join(firefox, ",") {
+		t.Errorf("chrome and firefox pseudo-header orders should differ: %v", chrome)
+	}
+	if strings.Join(chrome, ",") == strings.Join(safari, ",") {
+		t.Errorf("chrome and safari pseudo-header orders should differ: %v", chrome)
+	}
+}
+
+func TestPlatformHeaders(t *testing.T) {
+	linux := DefaultHeadersForPlatform("chrome_133", PlatformLinux)
+	if !strings.Contains(linux["user-agent"], "X11; Linux x86_64") || linux["sec-ch-ua-platform"] != `"Linux"` {
+		t.Errorf("linux chrome headers = ua=%q plat=%q", linux["user-agent"], linux["sec-ch-ua-platform"])
+	}
+
+	mac := DefaultHeadersForPlatform("chrome_133", PlatformMacOS)
+	if !strings.Contains(mac["user-agent"], "Macintosh; Intel Mac OS X 10_15_7") || mac["sec-ch-ua-platform"] != `"macOS"` {
+		t.Errorf("mac chrome headers = ua=%q plat=%q", mac["user-agent"], mac["sec-ch-ua-platform"])
+	}
+
+	win := DefaultHeadersForPlatform("chrome_133", PlatformWindows)
+	if !strings.Contains(win["user-agent"], "Windows NT 10.0; Win64; x64") || win["sec-ch-ua-platform"] != `"Windows"` {
+		t.Errorf("windows chrome headers = ua=%q plat=%q", win["user-agent"], win["sec-ch-ua-platform"])
+	}
+
+	ffLinux := DefaultHeadersForPlatform("firefox_123", PlatformLinux)
+	if !strings.Contains(ffLinux["user-agent"], "X11; Linux x86_64") {
+		t.Errorf("linux firefox ua = %q", ffLinux["user-agent"])
+	}
+
+	// Safari and iOS ignore Platform overrides because their profiles are Apple-only.
+	sf := DefaultHeadersForPlatform("safari_16_0", PlatformLinux)
+	if !strings.Contains(sf["user-agent"], "Macintosh") {
+		t.Errorf("safari ua = %q", sf["user-agent"])
+	}
+	ios := DefaultHeadersForPlatform("safari_ios_18_5", PlatformLinux)
+	if !strings.Contains(ios["user-agent"], "iPhone") {
+		t.Errorf("ios ua = %q", ios["user-agent"])
+	}
+
+	auto := DefaultHeadersForPlatform("chrome_133", PlatformAuto)
+	switch runtime.GOOS {
+	case "linux":
+		if auto["sec-ch-ua-platform"] != `"Linux"` {
+			t.Errorf("auto on linux = %q", auto["sec-ch-ua-platform"])
+		}
+	case "darwin":
+		if auto["sec-ch-ua-platform"] != `"macOS"` {
+			t.Errorf("auto on darwin = %q", auto["sec-ch-ua-platform"])
+		}
+	default:
+		if auto["sec-ch-ua-platform"] != `"Windows"` {
+			t.Errorf("auto on %s = %q", runtime.GOOS, auto["sec-ch-ua-platform"])
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.Header.Get("User-Agent") + "|" + r.Header.Get("Sec-Ch-Ua-Platform")))
+	}))
+	defer srv.Close()
+
+	c := New(Options{Profile: "chrome_133", Platform: PlatformLinux, Timeout: 5 * time.Second})
+	resp, err := c.Get(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("Client.Get(PlatformLinux): %v", err)
+	}
+	if !strings.Contains(string(resp.Body), "X11; Linux x86_64") || !strings.HasSuffix(string(resp.Body), `|"Linux"`) {
+		t.Errorf("wire headers = %q", resp.Body)
 	}
 }

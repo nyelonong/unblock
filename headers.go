@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 
 	"github.com/bogdanfinn/tls-client/profiles"
@@ -15,6 +16,15 @@ const (
 	FetchModeNavigate = "navigate"
 	// FetchModeCORS selects subresource fetch/XHR headers (used for JSON/API calls).
 	FetchModeCORS = "cors"
+
+	// PlatformWindows selects Windows User-Agent and Sec-CH-UA-Platform tokens (default).
+	PlatformWindows = "windows"
+	// PlatformLinux selects Linux User-Agent and Sec-CH-UA-Platform tokens.
+	PlatformLinux = "linux"
+	// PlatformMacOS selects macOS User-Agent and Sec-CH-UA-Platform tokens.
+	PlatformMacOS = "macos"
+	// PlatformAuto matches runtime.GOOS so HTTP headers agree with the host TCP stack.
+	PlatformAuto = "auto"
 )
 
 // defaultAccept is the navigation Accept header recent Chromium sends.
@@ -57,8 +67,17 @@ func splitVersion(v string) (major, minor string) {
 // decompresses the body. Setting it here leaves the response compressed, which
 // silently shrinks the HTML and breaks substring checks.
 func DefaultHeaders(profile string) map[string]string {
+	return DefaultHeadersForPlatform(profile, "")
+}
+
+// DefaultHeadersForPlatform returns browser-consistent navigation headers for
+// a TLS profile and OS platform (PlatformWindows, PlatformLinux, PlatformMacOS,
+// or PlatformAuto). Empty defaults to PlatformWindows.
+func DefaultHeadersForPlatform(profile, platform string) map[string]string {
 	client, version := profileIdentity(profile)
 	major, minor := splitVersion(version)
+	plat := resolvePlatform(platform)
+	secPlatform := secCHPlatform(plat)
 
 	h := map[string]string{
 		"accept":                    defaultAccept,
@@ -82,43 +101,183 @@ func DefaultHeaders(profile string) map[string]string {
 			major + "." + minor + " Safari/605.1.15"
 
 	case "firefox":
-		h["user-agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:" + major +
+		h["user-agent"] = "Mozilla/5.0 (" + firefoxOSToken(plat) + "; rv:" + major +
 			".0) Gecko/20100101 Firefox/" + major + ".0"
 
 	case "brave":
-		h["user-agent"] = chromeUA(major)
+		h["user-agent"] = chromeUAForPlatform(major, plat)
 		h["sec-ch-ua"] = `"Brave";v="` + major + `", "Chromium";v="` + major + `", "Not(A:Brand";v="24"`
 		h["sec-ch-ua-mobile"] = "?0"
-		h["sec-ch-ua-platform"] = `"Windows"`
+		h["sec-ch-ua-platform"] = secPlatform
 
 	case "opera":
-		h["user-agent"] = chromeUA(major) + " OPR/" + major + ".0.0.0"
+		h["user-agent"] = chromeUAForPlatform(major, plat) + " OPR/" + major + ".0.0.0"
 		h["sec-ch-ua"] = `"Opera";v="` + major + `", "Chromium";v="` + major + `", "Not(A:Brand";v="24"`
 		h["sec-ch-ua-mobile"] = "?0"
-		h["sec-ch-ua-platform"] = `"Windows"`
+		h["sec-ch-ua-platform"] = secPlatform
 
 	case "chrome", "chromium":
-		h["user-agent"] = chromeUA(major)
+		h["user-agent"] = chromeUAForPlatform(major, plat)
 		h["sec-ch-ua"] = `"Chromium";v="` + major + `", "Not(A:Brand";v="24", "Google Chrome";v="` + major + `"`
 		h["sec-ch-ua-mobile"] = "?0"
-		h["sec-ch-ua-platform"] = `"Windows"`
+		h["sec-ch-ua-platform"] = secPlatform
 
 	default:
 		// Non-browser presets (mobile SDKs, cloudscraper, ...) have no honest UA
 		// template, so borrow the package default identity instead of inventing one.
 		defVersion := profiles.DefaultClientProfile.GetClientHelloId().Version
 		dmajor, _ := splitVersion(defVersion)
-		h["user-agent"] = chromeUA(dmajor)
+		h["user-agent"] = chromeUAForPlatform(dmajor, plat)
 		h["sec-ch-ua"] = `"Chromium";v="` + dmajor + `", "Not(A:Brand";v="24", "Google Chrome";v="` + dmajor + `"`
 		h["sec-ch-ua-mobile"] = "?0"
-		h["sec-ch-ua-platform"] = `"Windows"`
+		h["sec-ch-ua-platform"] = secPlatform
 	}
 	return h
 }
 
+func resolvePlatform(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case PlatformAuto:
+		switch runtime.GOOS {
+		case "linux":
+			return PlatformLinux
+		case "darwin":
+			return PlatformMacOS
+		default:
+			return PlatformWindows
+		}
+	case PlatformLinux:
+		return PlatformLinux
+	case PlatformMacOS, "darwin", "mac":
+		return PlatformMacOS
+	default:
+		return PlatformWindows
+	}
+}
+
+func secCHPlatform(plat string) string {
+	switch plat {
+	case PlatformLinux:
+		return `"Linux"`
+	case PlatformMacOS:
+		return `"macOS"`
+	default:
+		return `"Windows"`
+	}
+}
+
+func chromeOSToken(plat string) string {
+	switch plat {
+	case PlatformLinux:
+		return "X11; Linux x86_64"
+	case PlatformMacOS:
+		return "Macintosh; Intel Mac OS X 10_15_7"
+	default:
+		return "Windows NT 10.0; Win64; x64"
+	}
+}
+
+func firefoxOSToken(plat string) string {
+	switch plat {
+	case PlatformLinux:
+		return "X11; Linux x86_64"
+	case PlatformMacOS:
+		return "Macintosh; Intel Mac OS X 10.15"
+	default:
+		return "Windows NT 10.0; Win64; x64"
+	}
+}
+
 func chromeUA(major string) string {
-	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" +
+	return chromeUAForPlatform(major, PlatformWindows)
+}
+
+func chromeUAForPlatform(major, plat string) string {
+	return "Mozilla/5.0 (" + chromeOSToken(plat) + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" +
 		major + ".0.0.0 Safari/537.36"
+}
+
+// headerOrder returns the lowercase wire header order matching the profile's
+// browser family for fhttp.HeaderOrderKey.
+func headerOrder(profile string) []string {
+	client, _ := profileIdentity(profile)
+	switch strings.ToLower(client) {
+	case "firefox":
+		return []string{
+			"host",
+			"user-agent",
+			"accept",
+			"accept-language",
+			"accept-encoding",
+			"referer",
+			"content-type",
+			"content-length",
+			"origin",
+			"connection",
+			"cookie",
+			"upgrade-insecure-requests",
+			"sec-fetch-dest",
+			"sec-fetch-mode",
+			"sec-fetch-site",
+			"sec-fetch-user",
+			"priority",
+			"pragma",
+			"cache-control",
+		}
+	case "safari", "ios":
+		return []string{
+			"host",
+			"sec-fetch-dest",
+			"user-agent",
+			"accept",
+			"referer",
+			"sec-fetch-site",
+			"sec-fetch-mode",
+			"accept-language",
+			"accept-encoding",
+			"content-type",
+			"content-length",
+			"origin",
+			"priority",
+			"cookie",
+			"connection",
+			"upgrade-insecure-requests",
+		}
+	default:
+		return []string{
+			"host",
+			"connection",
+			"content-length",
+			"pragma",
+			"cache-control",
+			"sec-ch-ua",
+			"sec-ch-ua-mobile",
+			"sec-ch-ua-platform",
+			"upgrade-insecure-requests",
+			"origin",
+			"content-type",
+			"user-agent",
+			"accept",
+			"sec-fetch-site",
+			"sec-fetch-mode",
+			"sec-fetch-user",
+			"sec-fetch-dest",
+			"referer",
+			"accept-encoding",
+			"accept-language",
+			"cookie",
+		}
+	}
+}
+
+// pseudoHeaderOrder returns a fresh copy of the profile's HTTP/2 pseudo-header
+// order for fhttp.PHeaderOrderKey.
+func pseudoHeaderOrder(profile string) []string {
+	porder := profileByName(profile).GetPseudoHeaderOrder()
+	if len(porder) == 0 {
+		return nil
+	}
+	return append([]string(nil), porder...)
 }
 
 func resolveFetchMode(method string, req Request) (string, error) {
@@ -142,8 +301,8 @@ func resolveFetchMode(method string, req Request) (string, error) {
 // buildRequestHeaders computes browser-consistent headers for a single request,
 // adjusting Accept, Sec-Fetch-*, and Origin for navigate vs cors mode before
 // applying Client-level and Request-level overrides.
-func buildRequestHeaders(profile string, clientHeaders map[string]string, method string, req Request, mode string) map[string]string {
-	h := DefaultHeaders(profile)
+func buildRequestHeaders(profile, platform string, clientHeaders map[string]string, method string, req Request, mode string) map[string]string {
+	h := DefaultHeadersForPlatform(profile, platform)
 	if mode == FetchModeCORS {
 		h["accept"] = "*/*"
 		h["sec-fetch-dest"] = "empty"

@@ -420,7 +420,7 @@ func (l *Ladder) do(ctx context.Context, req Request) (*Response, error) {
 			results = append(results, ar)
 			lastBlock = b
 			lastErr = nil
-			if b.ipBoundBlock() {
+			if b.IPBound() {
 				break
 			}
 			continue

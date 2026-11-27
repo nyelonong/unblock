@@ -33,7 +33,7 @@ headers alone. A bare client therefore sends `Go-http-client/2.0` **with a Chrom
 TLS fingerprint** — a mismatch any WAF will flag, and the kind of thing you only
 notice by looking at what the server actually receives.
 
-`unblock` derives a consistent header set from the profile and the request's
+`unblock` derives a consistent header set **and wire header order** (`Header-Order:` and HTTP/2 `PHeader-Order:`) from the profile and the request's
 fetch mode (`FetchModeNavigate` for `GET`/`HEAD`, `FetchModeCORS` for `Post` and
 API payloads):
 
@@ -61,8 +61,26 @@ resp, err := c.DoRequest(ctx, unblock.Request{
 ```
 
 `unblock.DefaultHeaders("chrome_133")` returns the navigation defaults if you
-need the raw map. Override through `Options.Headers` or `Request.Headers` only
+need the raw map (`DefaultHeadersForPlatform` or `Options.Platform` — `PlatformAuto`, `PlatformLinux`, `PlatformMacOS`, `PlatformWindows` — lets the UA and `Sec-CH-UA-Platform` match your Linux/macOS host instead of defaulting to Windows). Override through `Options.Headers` or `Request.Headers` only
 when the value stays consistent with the profile.
+
+### Standard `net/http.RoundTripper` and Challenge Escalation
+
+Both `*Client` and `*Ladder` implement `http.RoundTripper`, so `unblock` can drop straight into `&http.Client{Transport: ...}` or any standard `http.RoundTripper` middleware chain without coupling your packages to `unblock.Response`. Wrap it with `NewEscalate` to fall back to `cdp.Transport` (or harvest clearance cookies back into `Client`) only when a request hits a JS/captcha challenge:
+
+```go
+l := unblock.NewLadder(unblock.Options{
+    Platform:         unblock.PlatformAuto,
+    DisableRedirects: true, // let http.Client own redirects and cookies when desired
+    DisableCookies:   true,
+})
+esc := unblock.NewEscalate(unblock.EscalateOptions{
+    Primary:  l,
+    Fallback: cdpTr, // only called on Block.Challenge()
+})
+hc := &http.Client{Transport: esc}
+resp, err := hc.Get("https://example.com")
+```
 
 ## 3. Automatic HTTP/1.1 fallback, body guards, and cookies
 
@@ -203,6 +221,14 @@ if b.RateLimited() {
 
 Plain origin `403` and `429` responses (a normal "forbidden" page, a login wall, or an application JSON quota error behind Cloudflare CDN) are intentionally **not** treated as WAF blocks.
 
+If you already use `net/http` or another HTTP client and only want WAF block classification without pulling in `tls-client` or `quic-go`, import the zero-dependency `github.com/nyelonong/unblock/classify` subpackage (standard library only):
+
+```go
+if b := classify.Classify(resp.StatusCode, resp.Header, body); b != nil {
+    log.Printf("blocked: %s (%s)", b.Kind, b.Hint)
+}
+```
+
 ## Per-host cooldown
 
 Cloudflare blocks are sticky: hammering the same host within a short window tends to escalate the block. `Cooldown` buys distance, and `MarkFor` honors upstream `Retry-After` durations when available:
@@ -246,7 +272,34 @@ and connects to the target itself, so the guard has to live in the proxy.
 
 **It does not execute JavaScript.** A managed Cloudflare challenge (Turnstile, the "Checking your browser" page that computes a token) still cannot be bypassed — fingerprints only win against rules that are purely TLS/h2 based.
 
-The package tells you that this is what happened (`CF_CHALLENGE`) instead of pretending to solve it. For that you need a real browser: FlareSolverr, [`go-rod`](https://github.com/go-rod/rod), or the end user's own browser.
+The package tells you that this is what happened (`CF_CHALLENGE`) instead of pretending to solve it. For JS-rendered pages or managed challenges, use the zero-dependency `github.com/nyelonong/unblock/cdp` subpackage (an `http.RoundTripper` over raw Chrome DevTools Protocol) against a local or Docker Chromium instance:
+
+```bash
+# On a Linux VPS, run Chromium bound to localhost only:
+docker run -d --name chrome --shm-size=1g -p 127.0.0.1:9222:9222 chromedp/headless-shell:latest
+```
+
+```go
+tr := cdp.New(cdp.Options{
+    DebugURL:       "http://127.0.0.1:9222",
+    BlockResources: cdp.DefaultBlockedResources(), // abort images/media/fonts/css
+    IsolateContext: true,
+})
+defer tr.Close()
+
+// 1) Rendered DOM via standard http.Client:
+hc := &http.Client{Transport: tr}
+resp, err := hc.Get("https://example.com")
+
+// 2) Or intercept a JS-signed XHR JSON response directly:
+ctx = cdp.WithConfig(ctx, cdp.RequestConfig{InterceptURLContains: "/api/v4/search/search_items"})
+req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://shopee.co.id/search?keyword=keyboard", nil)
+apiResp, err := hc.Do(req)
+
+// 3) Or solve a challenge once and hand cookies + UA back to unblock.Client:
+hr, err := tr.Harvest(ctx, "https://example.com")
+client.SetCookies(hr.FinalURL, hr.Cookies)
+```
 
 Also out of scope: IP reputation and behaviour. A datacenter IP is often blocked even with a perfect fingerprint — use `Options.ProxyURL` to leave that IP behind.
 
@@ -267,15 +320,20 @@ func (c *Client) Head(ctx context.Context, url string) (*Response, error)
 func (c *Client) Do(ctx context.Context, method, url string) (*Response, error)
 func (c *Client) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
 func (c *Client) DoRequest(ctx context.Context, r Request) (*Response, error)
+func (c *Client) RoundTrip(req *http.Request) (*http.Response, error)
 func (c *Client) Cookies(rawURL string) []*http.Cookie
 func (c *Client) SetCookies(rawURL string, cookies []*http.Cookie)
 func (c *Client) CloseIdleConnections()
 
 func DefaultHeaders(profile string) map[string]string
+func DefaultHeadersForPlatform(profile, platform string) map[string]string
+func NewEscalate(opts EscalateOptions) *Escalate
+func (e *Escalate) RoundTrip(req *http.Request) (*http.Response, error)
 func PublicDialer() *net.Dialer
 func Classify(r *Response) *Block
 func (b *Block) Challenge() bool
 func (b *Block) RateLimited() bool
+func (b *Block) IPBound() bool
 func HostOf(rawURL string) string
 func NewCooldown(window time.Duration) *Cooldown
 func (c *Cooldown) Mark(host string)
@@ -291,17 +349,30 @@ func (l *Ladder) Get(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Head(ctx context.Context, url string) (*Response, error)
 func (l *Ladder) Post(ctx context.Context, url, contentType string, body []byte) (*Response, error)
 func (l *Ladder) DoRequest(ctx context.Context, req Request) (*Response, error)
+func (l *Ladder) RoundTrip(req *http.Request) (*http.Response, error)
 func (l *Ladder) Winner() Fetcher
 func (l *Ladder) WinnerFor(host string) Fetcher
 func (l *Ladder) Last() []AttemptResult
 func (l *Ladder) CloseIdleConnections()
 ```
 
-`Options`: `Profile`, `ProxyURL`, `Timeout`, `MaxBody`, `Headers`, `AllowedContentTypes`, `ForceHTTP1`, `ProtocolRacing`, `InsecureSkipVerify`, `DisableRedirects`, `MaxRedirects`, `DisableCookies`, `Dialer`.
+`Options`: `Profile`, `Platform`, `ProxyURL`, `Timeout`, `MaxBody`, `Headers`, `AllowedContentTypes`, `ForceHTTP1`, `ProtocolRacing`, `InsecureSkipVerify`, `DisableRedirects`, `MaxRedirects`, `DisableCookies`, `Dialer`.
 
 `Request`: `Method`, `URL`, `Headers`, `Referer`, `ContentType`, `Body`, `FetchMode`.
 
 `Response`: `StatusCode`, `Header`, `Body`, `FinalURL`, `Proto`, `Attempts`, `HTTP1`, `Truncated`, `Trail`, plus `Get(header)` and `Blocked()`.
+
+Zero-dependency classification subpackage (`github.com/nyelonong/unblock/classify`):
+
+```go
+const MaxRetryAfter = 24 * time.Hour
+type Block struct { ... }
+func Classify(status int, header http.Header, body []byte) *Block
+func ClassifyAt(status int, header http.Header, body []byte, now time.Time) *Block
+func (b *Block) Challenge() bool
+func (b *Block) RateLimited() bool
+func (b *Block) IPBound() bool
+```
 
 ## Test
 
