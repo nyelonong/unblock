@@ -70,6 +70,8 @@ type Options struct {
 	Platform string
 
 	// ProxyURL is optional: "http://127.0.0.1:8080" or "socks5://10.0.0.2:1080".
+	// It is the only source of a proxy: HTTPS_PROXY and HTTP_PROXY from the
+	// environment are ignored on every path.
 	ProxyURL string
 
 	// Timeout per attempt. Zero means DefaultTimeout.
@@ -211,49 +213,45 @@ func New(opts Options) *Client {
 	return c
 }
 
+// build creates the tls-client transport. It reads connection settings only
+// from the transport policy, never from Options directly.
 func build(opts Options, forceH1 bool, jar tlsclient.CookieJar) (tlsclient.HttpClient, error) {
+	p, err := resolvePolicy(opts, forceH1)
+	if err != nil {
+		return nil, err
+	}
 	o := []tlsclient.HttpClientOption{
-		tlsclient.WithTimeoutSeconds(int(opts.Timeout.Seconds()) + 1),
+		tlsclient.WithTimeoutSeconds(int(p.timeout.Seconds()) + 1),
 		tlsclient.WithClientProfile(profileByName(opts.Profile)),
 	}
 	if jar != nil {
 		o = append(o, tlsclient.WithCookieJar(jar))
 	}
-	if opts.InsecureSkipVerify {
+	if p.insecure {
 		o = append(o, tlsclient.WithInsecureSkipVerify())
 	}
-	if opts.DisableRedirects {
+	switch p.redirects {
+	case redirectNone:
 		o = append(o, tlsclient.WithNotFollowRedirects())
-	} else if opts.MaxRedirects > 0 {
-		maxHops := opts.MaxRedirects
+	case redirectCapped:
 		o = append(o, tlsclient.WithCustomRedirectFunc(func(_ *fhttp.Request, via []*fhttp.Request) error {
-			if len(via) > maxHops {
-				return ErrTooManyRedirects
-			}
-			return nil
+			return p.checkRedirect(len(via))
 		}))
 	}
-
-	if opts.Dialer != nil {
-		o = append(o, tlsclient.WithDialer(*opts.Dialer))
+	if p.dialer != nil {
+		o = append(o, tlsclient.WithDialer(*p.dialer))
 	}
-
-	switch {
-	case forceH1:
-		o = append(o, tlsclient.WithForceHttp1(), tlsclient.WithDisableHttp3())
-	case opts.Dialer != nil:
-		o = append(o, tlsclient.WithDisableHttp3())
-	case opts.ProtocolRacing && opts.ProxyURL == "":
+	if p.forceH1 {
+		o = append(o, tlsclient.WithForceHttp1())
+	}
+	if p.http3 {
 		o = append(o, tlsclient.WithProtocolRacing())
-	case opts.ProxyURL != "":
-		// HTTP CONNECT tunnels TCP only, so a QUIC handshake cannot travel
-		// through it. Racing with a proxy configured does not degrade to h2 over
-		// the proxy -- it connects directly and leaves the caller's real IP
-		// exposed. Never race when an egress is configured.
+	}
+	if p.disableH3 {
 		o = append(o, tlsclient.WithDisableHttp3())
 	}
-	if opts.ProxyURL != "" {
-		o = append(o, tlsclient.WithProxyUrl(opts.ProxyURL))
+	if p.proxyURL != "" {
+		o = append(o, tlsclient.WithProxyUrl(p.proxyURL))
 	}
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), o...)
 }
@@ -495,40 +493,24 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	hc := &http.Client{Timeout: c.opts.Timeout, Jar: c.stdJar}
-	if c.opts.DisableRedirects {
+	p, err := resolvePolicy(c.opts, false)
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: p.timeout, Jar: c.stdJar}
+	switch p.redirects {
+	case redirectNone:
 		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
-	} else if c.opts.MaxRedirects > 0 {
-		maxHops := c.opts.MaxRedirects
+	case redirectCapped:
 		hc.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
-			if len(via) > maxHops {
-				return ErrTooManyRedirects
-			}
-			return nil
+			return p.checkRedirect(len(via))
 		}
 	}
-	if c.opts.Dialer != nil || c.opts.ProxyURL != "" || c.opts.InsecureSkipVerify {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		if c.opts.ProxyURL != "" {
-			pu, err := neturl.Parse(c.opts.ProxyURL)
-			if err != nil {
-				return nil, err
-			}
-			transport.Proxy = http.ProxyURL(pu)
-		} else {
-			transport.Proxy = nil
-		}
-		if c.opts.Dialer != nil {
-			transport.DialContext = c.opts.Dialer.DialContext
-		}
-		if c.opts.InsecureSkipVerify {
-			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-		}
-		hc.Transport = transport
-		defer transport.CloseIdleConnections()
-	}
+	transport := stdTransport(p)
+	hc.Transport = transport
+	defer transport.CloseIdleConnections()
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -555,6 +537,25 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 		Attempts:   attempt,
 		Truncated:  truncated,
 	}, nil
+}
+
+// stdTransport builds the net/http transport for the policy. The proxy comes
+// only from Options.ProxyURL: HTTPS_PROXY and friends are ignored, the same as
+// on the tls-client path, so the egress route never depends on which other
+// options are set.
+func stdTransport(p transportPolicy) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if p.proxy != nil {
+		transport.Proxy = http.ProxyURL(p.proxy)
+	}
+	if p.dialer != nil {
+		transport.DialContext = p.dialer.DialContext
+	}
+	if p.insecure {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return transport
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, bool, error) {
