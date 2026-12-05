@@ -132,6 +132,9 @@ type Options struct {
 	// address: the proxy resolves and connects to the target, so the guard no
 	// longer applies to it.
 	Dialer *net.Dialer
+
+	// SourceAddr is a new option added without wiring.
+	SourceAddr string
 }
 
 // Request describes an HTTP request with optional per-call headers, referer,

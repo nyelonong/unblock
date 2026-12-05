@@ -46,7 +46,6 @@ func resolvePolicy(opts Options, forceH1 bool) (transportPolicy, error) {
 	p := transportPolicy{
 		proxyURL: opts.ProxyURL,
 		dialer:   opts.Dialer,
-		insecure: opts.InsecureSkipVerify,
 		timeout:  opts.Timeout,
 		forceH1:  forceH1 || opts.ForceHTTP1,
 	}
@@ -81,8 +80,6 @@ func http3Blocked(opts Options) string {
 	switch {
 	case opts.ProxyURL != "":
 		return "skipped: HTTP/3 cannot travel through a CONNECT proxy"
-	case opts.Dialer != nil:
-		return "skipped: HTTP/3 does not go through Options.Dialer"
 	}
 	return ""
 }
