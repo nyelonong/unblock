@@ -1,0 +1,172 @@
+package unblock
+
+import (
+	"net"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// optionsRole classifies every Options field. "transport" fields are read only
+// by resolvePolicy. A field missing here fails TestEveryOptionsFieldIsClassified,
+// so whoever adds an option must decide where it is honored.
+var optionsRole = map[string]string{
+	"Profile":             "request",
+	"Platform":            "request",
+	"Headers":             "request",
+	"MaxBody":             "response",
+	"AllowedContentTypes": "response",
+	"DisableCookies":      "client",
+
+	"ProxyURL":           "transport",
+	"Timeout":            "transport",
+	"ForceHTTP1":         "transport",
+	"ProtocolRacing":     "transport",
+	"InsecureSkipVerify": "transport",
+	"DisableRedirects":   "transport",
+	"MaxRedirects":       "transport",
+	"Dialer":             "transport",
+}
+
+func TestEveryOptionsFieldIsClassified(t *testing.T) {
+	typ := reflect.TypeOf(Options{})
+	for i := 0; i < typ.NumField(); i++ {
+		name := typ.Field(i).Name
+		if _, ok := optionsRole[name]; !ok {
+			t.Errorf("Options.%s has no role in optionsRole (policy_test.go). "+
+				"If it changes how connections are made, read it in resolvePolicy "+
+				"(policy.go) and mark it \"transport\"; build and stdTransport then "+
+				"honor it on every path.", name)
+		}
+	}
+	for name := range optionsRole {
+		if _, ok := typ.FieldByName(name); !ok {
+			t.Errorf("optionsRole lists %q, which is not an Options field", name)
+		}
+	}
+}
+
+// TestTransportOptionsChangeThePolicy proves resolvePolicy reads every
+// transport field: setting it alone must change the policy. This is the check
+// that fails when a connection option is wired into one transport only.
+func TestTransportOptionsChangeThePolicy(t *testing.T) {
+	base, err := resolvePolicy(Options{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, role := range optionsRole {
+		if role != "transport" {
+			continue
+		}
+		var opts Options
+		setNonZero(t, reflect.ValueOf(&opts).Elem().FieldByName(name), name)
+		got, err := resolvePolicy(opts, false)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if reflect.DeepEqual(got, base) {
+			t.Errorf("setting Options.%s does not change resolvePolicy; "+
+				"the transports would ignore it", name)
+		}
+	}
+}
+
+func setNonZero(t *testing.T, v reflect.Value, name string) {
+	t.Helper()
+	switch v.Interface().(type) {
+	case bool:
+		v.SetBool(true)
+	case string:
+		v.SetString("http://127.0.0.1:8080")
+	case int:
+		v.SetInt(3)
+	case time.Duration:
+		v.SetInt(int64(5 * time.Second))
+	case *net.Dialer:
+		v.Set(reflect.ValueOf(&net.Dialer{}))
+	default:
+		t.Fatalf("Options.%s: setNonZero does not know type %s; add a case", name, v.Type())
+	}
+}
+
+// TestHTTP3NeverWithProxyOrDialer pins the rule behind 2886910 and the Dialer
+// work: QUIC must never run when a proxy (real IP would leak) or a Dialer
+// (its Control hook would be bypassed) is set, on any path.
+func TestHTTP3NeverWithProxyOrDialer(t *testing.T) {
+	for _, racing := range []bool{false, true} {
+		for _, proxy := range []bool{false, true} {
+			for _, dialer := range []bool{false, true} {
+				for _, forceH1 := range []bool{false, true} {
+					opts := Options{ProtocolRacing: racing, ForceHTTP1: forceH1}
+					if proxy {
+						opts.ProxyURL = "http://127.0.0.1:8080"
+					}
+					if dialer {
+						opts.Dialer = PublicDialer()
+					}
+					p, err := resolvePolicy(opts, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := racing && !proxy && !dialer && !forceH1
+					if p.http3 != want {
+						t.Errorf("racing=%t proxy=%t dialer=%t forceH1=%t: http3=%t, want %t",
+							racing, proxy, dialer, forceH1, p.http3, want)
+					}
+					if (proxy || dialer || forceH1) && !p.disableH3 {
+						t.Errorf("racing=%t proxy=%t dialer=%t forceH1=%t: HTTP/3 not disabled",
+							racing, proxy, dialer, forceH1)
+					}
+					if (http3Blocked(opts) != "") != (proxy || dialer) {
+						t.Errorf("proxy=%t dialer=%t: http3Blocked=%q", proxy, dialer, http3Blocked(opts))
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestStdTransportHonorsPolicy checks the net/http fallback applies the same
+// connection settings as the tls-client path.
+func TestStdTransportHonorsPolicy(t *testing.T) {
+	if tr := stdTransport(transportPolicy{}); tr != nil {
+		t.Fatal("no proxy, dialer or TLS override must use http.DefaultTransport")
+	}
+
+	d := PublicDialer()
+	p, err := resolvePolicy(Options{ProxyURL: "http://127.0.0.1:8080", Dialer: d, InsecureSkipVerify: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := stdTransport(p)
+	if tr == nil {
+		t.Fatal("expected a custom transport")
+	}
+	u, err := tr.Proxy(nil)
+	if err != nil || u == nil || u.Host != "127.0.0.1:8080" {
+		t.Errorf("proxy = %v, %v; want 127.0.0.1:8080", u, err)
+	}
+	if tr.DialContext == nil {
+		t.Error("Dialer not applied")
+	}
+	if tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Error("InsecureSkipVerify not applied")
+	}
+
+	// Dialer without proxy: no proxy from the environment either.
+	p, _ = resolvePolicy(Options{Dialer: d}, false)
+	if tr := stdTransport(p); tr == nil || tr.Proxy != nil {
+		t.Error("with a Dialer and no ProxyURL, the transport must not use a proxy")
+	}
+}
+
+func TestCheckRedirect(t *testing.T) {
+	p, _ := resolvePolicy(Options{MaxRedirects: 2}, false)
+	if p.checkRedirect(2) != nil || p.checkRedirect(3) != ErrTooManyRedirects {
+		t.Error("MaxRedirects=2 must allow 2 hops and stop the 3rd")
+	}
+	p, _ = resolvePolicy(Options{DisableRedirects: true, MaxRedirects: 2}, false)
+	if p.redirects != redirectNone {
+		t.Error("DisableRedirects must win over MaxRedirects")
+	}
+}
