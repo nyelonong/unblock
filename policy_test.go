@@ -129,10 +129,6 @@ func TestHTTP3NeverWithProxyOrDialer(t *testing.T) {
 // TestStdTransportHonorsPolicy checks the net/http fallback applies the same
 // connection settings as the tls-client path.
 func TestStdTransportHonorsPolicy(t *testing.T) {
-	if tr := stdTransport(transportPolicy{}); tr != nil {
-		t.Fatal("no proxy, dialer or TLS override must use http.DefaultTransport")
-	}
-
 	d := PublicDialer()
 	p, err := resolvePolicy(Options{ProxyURL: "http://127.0.0.1:8080", Dialer: d, InsecureSkipVerify: true}, false)
 	if err != nil {
@@ -153,10 +149,27 @@ func TestStdTransportHonorsPolicy(t *testing.T) {
 		t.Error("InsecureSkipVerify not applied")
 	}
 
-	// Dialer without proxy: no proxy from the environment either.
-	p, _ = resolvePolicy(Options{Dialer: d}, false)
-	if tr := stdTransport(p); tr == nil || tr.Proxy != nil {
-		t.Error("with a Dialer and no ProxyURL, the transport must not use a proxy")
+}
+
+// TestStdTransportIgnoresEnvironmentProxy pins the egress rule: the proxy
+// comes only from Options.ProxyURL, never from HTTPS_PROXY, whatever other
+// options are set. tls-client never reads the environment either.
+func TestStdTransportIgnoresEnvironmentProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	for name, opts := range map[string]Options{
+		"no options":    {},
+		"dialer":        {Dialer: PublicDialer()},
+		"insecure":      {InsecureSkipVerify: true},
+		"max redirects": {MaxRedirects: 2},
+	} {
+		p, err := resolvePolicy(opts, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tr := stdTransport(p); tr.Proxy != nil {
+			t.Errorf("%s: transport has a proxy func; HTTPS_PROXY must be ignored", name)
+		}
 	}
 }
 

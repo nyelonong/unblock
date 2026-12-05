@@ -70,6 +70,8 @@ type Options struct {
 	Platform string
 
 	// ProxyURL is optional: "http://127.0.0.1:8080" or "socks5://10.0.0.2:1080".
+	// It is the only source of a proxy: HTTPS_PROXY and HTTP_PROXY from the
+	// environment are ignored on every path.
 	ProxyURL string
 
 	// Timeout per attempt. Zero means DefaultTimeout.
@@ -506,10 +508,9 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 			return p.checkRedirect(len(via))
 		}
 	}
-	if transport := stdTransport(p); transport != nil {
-		hc.Transport = transport
-		defer transport.CloseIdleConnections()
-	}
+	transport := stdTransport(p)
+	hc.Transport = transport
+	defer transport.CloseIdleConnections()
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -538,12 +539,11 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 	}, nil
 }
 
-// stdTransport builds the net/http transport for the policy, or returns nil
-// when http.DefaultTransport fits (no proxy, dialer or TLS override).
+// stdTransport builds the net/http transport for the policy. The proxy comes
+// only from Options.ProxyURL: HTTPS_PROXY and friends are ignored, the same as
+// on the tls-client path, so the egress route never depends on which other
+// options are set.
 func stdTransport(p transportPolicy) *http.Transport {
-	if p.dialer == nil && p.proxy == nil && !p.insecure {
-		return nil
-	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	if p.proxy != nil {
