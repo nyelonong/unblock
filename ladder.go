@@ -334,22 +334,13 @@ func (l *Ladder) do(ctx context.Context, req Request) (*Response, error) {
 			break
 		}
 		a := l.attempts[idx]
-		// QUIC cannot traverse an HTTP CONNECT tunnel. Racing with an egress
-		// configured would connect directly and leak the caller's real IP, so a
-		// racing rung is skipped entirely rather than silently downgraded.
-		if a.ProtocolRacing && l.base.ProxyURL != "" {
-			results = append(results, AttemptResult{
-				Attempt: a,
-				Error:   "skipped: HTTP/3 cannot travel through a CONNECT proxy",
-			})
-			continue
-		}
-		if a.ProtocolRacing && l.base.Dialer != nil {
-			results = append(results, AttemptResult{
-				Attempt: a,
-				Error:   "skipped: HTTP/3 does not go through Options.Dialer",
-			})
-			continue
+		// A racing rung that the base options forbid (see http3Blocked) is
+		// skipped entirely rather than silently downgraded.
+		if a.ProtocolRacing {
+			if reason := http3Blocked(l.base); reason != "" {
+				results = append(results, AttemptResult{Attempt: a, Error: reason})
+				continue
+			}
 		}
 		tried++
 
