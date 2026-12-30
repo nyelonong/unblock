@@ -1,8 +1,15 @@
 package unblock
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -142,13 +149,110 @@ func TestStdTransportHonorsPolicy(t *testing.T) {
 	if err != nil || u == nil || u.Host != "127.0.0.1:8080" {
 		t.Errorf("proxy = %v, %v; want 127.0.0.1:8080", u, err)
 	}
-	if tr.DialContext == nil {
-		t.Error("Dialer not applied")
-	}
 	if tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
 		t.Error("InsecureSkipVerify not applied")
 	}
+}
 
+func TestStdTransportUsesDialer(t *testing.T) {
+	srv, hits := countingServer(t, func(http.ResponseWriter, *http.Request) {})
+	d, seen := refusingDialer(portOf(t, srv))
+	p, err := resolvePolicy(Options{Dialer: d}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := stdTransport(p)
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Error("want an error when the dialer refuses the address")
+	}
+	if len(seen()) == 0 || atomic.LoadInt32(hits) != 0 {
+		t.Errorf("dialer saw %v, server saw %d request(s); want the dialer to stop the request", seen(), atomic.LoadInt32(hits))
+	}
+}
+
+func TestStdTransportHonorsForceHTTP1(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	for _, insecure := range []bool{false, true} {
+		for _, forceH1 := range []bool{false, true} {
+			p, err := resolvePolicy(Options{ForceHTTP1: forceH1, InsecureSkipVerify: insecure}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := stdTransport(p)
+			if !insecure {
+				if tr.TLSClientConfig == nil {
+					tr.TLSClientConfig = &tls.Config{}
+				}
+				tr.TLSClientConfig.RootCAs = roots
+			}
+			resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+			if err != nil {
+				t.Fatalf("insecure=%t forceH1=%t: %v", insecure, forceH1, err)
+			}
+			_ = resp.Body.Close()
+			tr.CloseIdleConnections()
+			want := 2
+			if forceH1 {
+				want = 1
+			}
+			if resp.ProtoMajor != want {
+				t.Errorf("insecure=%t forceH1=%t: negotiated %s, want HTTP/%d", insecure, forceH1, resp.Proto, want)
+			}
+		}
+	}
+}
+
+type wrappedTransport struct{ http.RoundTripper }
+
+func TestStdTransportWithWrappedDefaultTransport(t *testing.T) {
+	old := http.DefaultTransport
+	http.DefaultTransport = wrappedTransport{old}
+	defer func() { http.DefaultTransport = old }()
+
+	srv, hits := countingServer(t, func(http.ResponseWriter, *http.Request) {})
+	c := &Client{opts: Options{Timeout: 5 * time.Second, MaxBody: DefaultMaxBody}}
+	if _, err := c.stdAttempt(t.Context(), http.MethodGet, srv.URL, nil, nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt32(hits) != 1 {
+		t.Errorf("server saw %d request(s), want 1", atomic.LoadInt32(hits))
+	}
+}
+
+func TestStdTransportIgnoresDefaultTransportTLSHooks(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	errHook := errors.New("DefaultTransport TLS hook used")
+
+	for name, def := range map[string]*http.Transport{
+		"DialTLSContext": {DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, errHook }},
+		"DialTLS":        {DialTLS: func(string, string) (net.Conn, error) { return nil, errHook }},
+	} {
+		http.DefaultTransport = def
+		p, err := resolvePolicy(Options{InsecureSkipVerify: true}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := stdTransport(p)
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		_ = resp.Body.Close()
+		tr.CloseIdleConnections()
+	}
 }
 
 // TestStdTransportIgnoresEnvironmentProxy pins the egress rule: the proxy

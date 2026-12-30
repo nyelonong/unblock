@@ -544,8 +544,15 @@ func (c *Client) stdAttempt(ctx context.Context, method, url string, headers map
 // on the tls-client path, so the egress route never depends on which other
 // options are set.
 func stdTransport(p transportPolicy) *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := &http.Transport{ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second}
+	// Programs may replace http.DefaultTransport with a wrapper, such as a tracer.
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = def.Clone()
+	}
 	transport.Proxy = nil
+	// A TLS dial hook on DefaultTransport would bypass the Dialer and ForceHTTP1.
+	transport.DialTLSContext = nil
+	transport.DialTLS = nil //nolint:staticcheck // deprecated, but Clone still copies it
 	if p.proxy != nil {
 		transport.Proxy = http.ProxyURL(p.proxy)
 	}
@@ -554,6 +561,14 @@ func stdTransport(p transportPolicy) *http.Transport {
 	}
 	if p.insecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	if p.forceH1 {
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP1(true)
+		// Clone keeps the "h2" ALPN entry that net/http added to DefaultTransport.
+		if transport.TLSClientConfig != nil {
+			transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
 	}
 	return transport
 }
